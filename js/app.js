@@ -1,0 +1,1269 @@
+(function () {
+  'use strict';
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const STORAGE_KEY = 'matheditor.document.v1';
+  const LANG_KEY = 'matheditor.lang';
+  const LIBS = {
+    html2pdf: 'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js',
+    jszip: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'
+  };
+  const CARET = '‸';
+
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); return true; } catch (e) { return false; } }
+  };
+
+  /* ================= i18n ================= */
+
+  let lang = store.get(LANG_KEY);
+  if (!window.ME_I18N[lang]) lang = 'zh';
+
+  function t(key, vars) {
+    let s = window.ME_I18N[lang][key];
+    if (s == null) s = window.ME_I18N.zh[key];
+    if (s == null) return key;
+    if (vars && typeof s === 'string') s = s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? vars[k] : ''));
+    return s;
+  }
+
+  function applyI18n() {
+    document.documentElement.lang = t('htmlLang');
+    document.title = t('appName');
+    $$('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+    $$('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', el.title); });
+    titleInput.placeholder = t('titlePlaceholder');
+    editor.dataset.placeholder = t('editorPlaceholder');
+    $('#lang-select').value = lang;
+    $$('.char-group-title').forEach(el => { el.textContent = t('groups')[el.dataset.group] || ''; });
+    moreButton.textContent = allChars.hidden ? t('more') : t('less');
+    buildHelp();
+    updateStats();
+    if (mathSession) mathSession.note.textContent = t('lossy');
+  }
+
+  /* ================= elements ================= */
+
+  const editor = $('#editor');
+  const titleInput = $('#doc-title');
+  const toolbar = $('#toolbar');
+  const popularChars = $('#popular-chars');
+  const allChars = $('#all-chars');
+  const commandRow = $('#math-commands');
+  const moreButton = $('#btn-more');
+  const statusEl = $('#status');
+  const statsEl = $('#stats');
+  const toastEl = $('#toast');
+
+  const MQ = window.MathQuill.getInterface(2);
+  document.execCommand('defaultParagraphSeparator', false, 'div');
+
+  /* ================= small helpers ================= */
+
+  let toastTimer = null;
+  function toast(message, isError) {
+    toastEl.textContent = message;
+    toastEl.classList.toggle('error', !!isError);
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.hidden = true; }, isError ? 5000 : 2600);
+  }
+
+  const scriptCache = {};
+  function loadScript(url) {
+    if (!scriptCache[url]) {
+      scriptCache[url] = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = url;
+        s.onload = resolve;
+        s.onerror = () => { delete scriptCache[url]; reject(new Error(t('libFailed'))); };
+        document.head.appendChild(s);
+      });
+    }
+    return scriptCache[url];
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function fileBaseName() {
+    const name = titleInput.value.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '').replace(/\s+/g, ' ').slice(0, 80);
+    return name || t('untitled');
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  }
+
+  function inMathEditor(node) {
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    return !!(el && el.closest('.math-editor'));
+  }
+
+  /* ================= formula rendering (MathJax -> SVG image) ================= */
+
+  let mathJaxReady = null;
+  function whenMathJaxReady() {
+    if (!mathJaxReady) {
+      mathJaxReady = new Promise(resolve => {
+        const check = () => {
+          const mj = window.MathJax;
+          if (mj && mj.startup && mj.startup.promise && mj.tex2svgPromise) mj.startup.promise.then(resolve);
+          else setTimeout(check, 40);
+        };
+        check();
+      });
+    }
+    return mathJaxReady;
+  }
+
+  const renderCache = new Map();
+  function renderLatex(latex) {
+    if (renderCache.has(latex)) return renderCache.get(latex);
+    const job = whenMathJaxReady().then(async () => {
+      const node = await window.MathJax.tex2svgPromise('\\displaystyle ' + latex, { display: false });
+      const svg = node.querySelector('svg');
+      const box = (svg.getAttribute('viewBox') || '0 0 0 0').split(/[\s,]+/).map(Number);
+      const w = box[2] / 1000;
+      const h = box[3] / 1000;
+      const v = (parseFloat(svg.style.verticalAlign) || 0) / 2; // MathJax ex -> em (1ex = 0.5em)
+      svg.removeAttribute('style');
+      svg.removeAttribute('role');
+      svg.removeAttribute('focusable');
+      svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      svg.setAttribute('width', (w * 16).toFixed(2) + 'px');
+      svg.setAttribute('height', (h * 16).toFixed(2) + 'px');
+      const error = !!svg.querySelector('[data-mml-node="merror"]');
+      const xml = new XMLSerializer().serializeToString(svg);
+      return { src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml), w, h, v, error };
+    });
+    renderCache.set(latex, job);
+    if (renderCache.size > 600) renderCache.delete(renderCache.keys().next().value);
+    return job;
+  }
+
+  // Computer Modern has a smaller x-height than the text font, so formulas are scaled up a little.
+  const MATH_SCALE = 1.1;
+
+  function applyRender(img, r) {
+    img.src = r.src;
+    img.style.width = (r.w * MATH_SCALE).toFixed(3) + 'em';
+    img.style.height = (r.h * MATH_SCALE).toFixed(3) + 'em';
+    img.style.verticalAlign = (r.v * MATH_SCALE).toFixed(3) + 'em';
+    img.classList.toggle('math-error', r.error);
+  }
+
+  function renderFormulaImg(img) {
+    const latex = img.dataset.latex;
+    return renderLatex(latex).then(r => {
+      if (img.dataset.latex === latex) applyRender(img, r);
+    }).catch(err => console.error('MathJax', err));
+  }
+
+  function createFormulaImg(latex) {
+    const img = document.createElement('img');
+    img.className = 'math';
+    img.dataset.latex = latex;
+    img.alt = latex;
+    renderFormulaImg(img);
+    return img;
+  }
+
+  function refreshFormulas(onlyMissing) {
+    const imgs = $$('img.math', editor).filter(img => img.dataset.latex || img.alt);
+    imgs.forEach(img => {
+      if (!img.dataset.latex) img.dataset.latex = img.alt;
+      img.alt = img.dataset.latex;
+      if (!onlyMissing || !img.getAttribute('src')) renderFormulaImg(img);
+    });
+    return Promise.all(imgs.map(img => renderLatex(img.dataset.latex).catch(() => null)));
+  }
+
+  /* ================= selection helpers ================= */
+
+  let savedRange = null;
+  document.addEventListener('selectionchange', () => {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return;
+    const r = sel.getRangeAt(0);
+    if (editor.contains(r.startContainer) && !inMathEditor(r.startContainer)) savedRange = r.cloneRange();
+  });
+
+  function ensureStructure() {
+    const html = editor.innerHTML.trim();
+    if (!html || html === '<br>') {
+      editor.innerHTML = '<div><br></div>';
+      return true;
+    }
+    return false;
+  }
+
+  function endOfDocumentRange() {
+    ensureStructure();
+    const r = document.createRange();
+    let last = editor.lastChild;
+    if (last && last.nodeType === 1 && last.tagName === 'DIV') {
+      const tail = last.lastChild;
+      if (tail && tail.nodeType === 1 && tail.tagName === 'BR') r.setStartBefore(tail);
+      else { r.selectNodeContents(last); r.collapse(false); }
+    } else {
+      r.selectNodeContents(editor);
+      r.collapse(false);
+    }
+    return r;
+  }
+
+  function getEditorRange() {
+    const sel = window.getSelection();
+    if (sel.rangeCount) {
+      const r = sel.getRangeAt(0);
+      if (editor.contains(r.startContainer) && !inMathEditor(r.startContainer)) return r;
+    }
+    if (savedRange && editor.contains(savedRange.startContainer)) return savedRange;
+    return endOfDocumentRange();
+  }
+
+  function selectRange(range) {
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function focusEditorAt(range) {
+    editor.focus({ preventScroll: true });
+    selectRange(range);
+  }
+
+  function placeCaret(node, where) {
+    const r = document.createRange();
+    if (where === 'before') r.setStartBefore(node);
+    else if (where === 'inside') r.setStart(node, 0);
+    else r.setStartAfter(node);
+    r.collapse(true);
+    focusEditorAt(r);
+  }
+
+  /* ================= document history (undo / redo) ================= */
+
+  const history = { stack: [], idx: -1, timer: null };
+
+  function nodePath(node) {
+    const path = [];
+    while (node && node !== editor) {
+      const parent = node.parentNode;
+      if (!parent) return null;
+      path.unshift(Array.prototype.indexOf.call(parent.childNodes, node));
+      node = parent;
+    }
+    return node === editor ? path : null;
+  }
+
+  function saveCaret() {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return null;
+    const r = sel.getRangeAt(0);
+    if (!editor.contains(r.startContainer)) return null;
+    const path = nodePath(r.startContainer);
+    return path ? { path, offset: r.startOffset } : null;
+  }
+
+  function restoreCaret(caret) {
+    let node = editor;
+    if (caret) {
+      for (const i of caret.path) {
+        node = node && node.childNodes[i];
+        if (!node) break;
+      }
+    }
+    if (caret && node) {
+      const max = node.nodeType === 3 ? node.length : node.childNodes.length;
+      const r = document.createRange();
+      r.setStart(node, Math.min(caret.offset, max));
+      r.collapse(true);
+      focusEditorAt(r);
+    } else {
+      focusEditorAt(endOfDocumentRange());
+    }
+  }
+
+  // Formula pictures are filled in asynchronously; leave their src/style out when comparing states.
+  function snapshotKey(html) {
+    return html.replace(/<img\b[^>]*\bclass="[^"]*\bmath\b[^"]*"[^>]*>/g, tag => tag.replace(/\s(?:src|style)="[^"]*"/g, ''));
+  }
+
+  function record() {
+    clearTimeout(history.timer);
+    if (mathSession) return;
+    const html = editor.innerHTML;
+    const snap = { html, key: snapshotKey(html), title: titleInput.value, caret: saveCaret() };
+    const top = history.stack[history.idx];
+    if (top && top.key === snap.key && top.title === snap.title) { top.html = snap.html; top.caret = snap.caret; return; }
+    history.stack.splice(history.idx + 1);
+    history.stack.push(snap);
+    if (history.stack.length > 300) history.stack.shift();
+    history.idx = history.stack.length - 1;
+  }
+
+  function scheduleRecord() {
+    clearTimeout(history.timer);
+    history.timer = setTimeout(record, 450);
+  }
+
+  function restoreSnapshot(snap) {
+    editor.innerHTML = snap.html;
+    titleInput.value = snap.title;
+    refreshFormulas(true);
+    restoreCaret(snap.caret);
+    contentChanged(false);
+  }
+
+  function undo() {
+    if (mathSession) closeMathEditor({ caret: false });
+    record();
+    if (history.idx > 0) { history.idx--; restoreSnapshot(history.stack[history.idx]); }
+  }
+
+  function redo() {
+    if (mathSession) closeMathEditor({ caret: false });
+    record();
+    if (history.idx < history.stack.length - 1) { history.idx++; restoreSnapshot(history.stack[history.idx]); }
+  }
+
+  /* ================= autosave & status ================= */
+
+  let saveTimer = null;
+
+  function serializeForStorage() {
+    const clone = editor.cloneNode(true);
+    const wrapper = clone.querySelector('.math-editor');
+    if (wrapper) {
+      const latex = mathSession ? mathSession.ta.value.trim() : '';
+      if (latex) {
+        const img = document.createElement('img');
+        img.className = 'math';
+        img.dataset.latex = latex;
+        img.alt = latex;
+        wrapper.replaceWith(img);
+      } else wrapper.remove();
+    }
+    // Formula pictures are re-rendered on load, so only the LaTeX is stored.
+    $$('img.math', clone).forEach(img => { img.removeAttribute('src'); img.removeAttribute('style'); });
+    return clone.innerHTML;
+  }
+
+  function saveNow() {
+    clearTimeout(saveTimer);
+    const ok = store.set(STORAGE_KEY, JSON.stringify({ title: titleInput.value, html: serializeForStorage(), updated: Date.now() }));
+    const time = new Date().toLocaleTimeString(t('htmlLang'), { hour: '2-digit', minute: '2-digit' });
+    statusEl.textContent = ok ? t('saved', { time }) : t('saveFailed');
+    statusEl.classList.toggle('error', !ok);
+  }
+
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveNow, 700);
+  }
+
+  function updateStats() {
+    const formulas = editor.querySelectorAll('img.math').length + (mathSession && mathSession.ta.value.trim() ? 1 : 0);
+    let chars = 0;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => (inMathEditor(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)
+    });
+    while (walker.nextNode()) chars += walker.currentNode.nodeValue.replace(/\s/g, '').length;
+    statsEl.textContent = t('stats', { formulas, chars });
+  }
+
+  function updateEmptyState() {
+    const empty = !editor.textContent.trim() && !editor.querySelector('img, .math-editor');
+    editor.classList.toggle('is-empty', empty);
+  }
+
+  function contentChanged(recordHistory = true) {
+    updateEmptyState();
+    updateStats();
+    scheduleSave();
+    if (recordHistory) scheduleRecord();
+  }
+
+  /* ================= equation editor ================= */
+
+  let mathSession = null;
+
+  const ALIASES = {
+    leq: 'le', geq: 'ge', neq: 'ne', to: 'rightarrow', gets: 'leftarrow', dfrac: 'frac', tfrac: 'frac',
+    lbrace: '{', rbrace: '}', lvert: '|', rvert: '|', vert: '|', implies: 'Rightarrow', iff: 'Leftrightarrow',
+    land: 'wedge', lor: 'vee', lnot: 'neg', emptyset: 'varnothing', empty: 'varnothing', O: 'varnothing',
+    nthroot: 'sqrt', mid: '|', ast: '*', colon: ':', lt: '<', gt: '>', ge: 'ge', le: 'le', ne: 'ne',
+    epsilon: 'epsilon', dots: 'ldots', cdots: 'cdots', bigcup: 'cup', bigcap: 'cap'
+  };
+  const IGNORED = new Set(['left', 'right', 'displaystyle', 'textstyle', ',', ' ', ';', ':', '!', 'quad', 'qquad', 'big', 'Big', 'bigg', 'Bigg', 'limits', 'nolimits', 'mathrm', 'operatorname']);
+
+  function latexTokens(s) {
+    const counts = new Map();
+    const re = /\\([a-zA-Z]+|.)|([A-Za-z0-9])/g;
+    let m;
+    while ((m = re.exec(s))) {
+      let key;
+      if (m[1] !== undefined) {
+        if (IGNORED.has(m[1])) continue;
+        key = '\\' + (ALIASES[m[1]] || m[1]);
+      } else key = m[2];
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }
+
+  // True when MathQuill could not represent everything that was typed in the LaTeX box.
+  function isLossy(source, visual) {
+    const a = latexTokens(source);
+    const b = latexTokens(visual);
+    for (const [key, n] of a) if ((b.get(key) || 0) < n) return true;
+    return false;
+  }
+
+  function autosize(ta) {
+    ta.style.height = 'auto';
+    ta.style.height = ta.scrollHeight + 'px';
+  }
+
+  function updatePreview(s) {
+    const latex = s.ta.value.trim();
+    renderLatex(latex).then(r => {
+      if (mathSession !== s || s.ta.value.trim() !== latex) return;
+      let img = s.preview.querySelector('img');
+      if (!img) { img = document.createElement('img'); img.className = 'math'; s.preview.appendChild(img); }
+      applyRender(img, r);
+    });
+  }
+
+  function checkLossy(s) {
+    const source = s.ta.value;
+    const lossy = !!source.trim() && isLossy(source, s.mq.latex());
+    s.lossy = lossy;
+    s.visual.hidden = lossy;
+    s.preview.hidden = !lossy;
+    s.note.hidden = !lossy;
+    if (lossy) updatePreview(s);
+  }
+
+  // Rewrites standard LaTeX into the spellings MathQuill's parser understands.
+  function toMathQuill(latex) {
+    return latex
+      .replace(/\\mathbb\s*\{\s*([NZQRCPH])\s*\}/g, '\\$1')
+      .replace(/\\mathbb\s*([NZQRCPH])(?![a-zA-Z])/g, '\\$1')
+      .replace(/\\not\s*\\subset(?![a-zA-Z])/g, '\\notsubset')
+      .replace(/\\not\s*\\supset(?![a-zA-Z])/g, '\\notsupset')
+      .replace(/\\not\s*\\in(?![a-zA-Z])/g, '\\notin');
+  }
+
+  // Checks once per snippet whether the visual editor can show it faithfully.
+  let scratchField = null;
+  const supportCache = new Map();
+  function mathQuillSupports(tex) {
+    if (supportCache.has(tex)) return supportCache.get(tex);
+    if (!scratchField) {
+      const el = document.createElement('span');
+      el.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden';
+      document.body.appendChild(el);
+      scratchField = MQ.MathField(el);
+    }
+    scratchField.latex(toMathQuill(tex));
+    const ok = !isLossy(tex, scratchField.latex());
+    supportCache.set(tex, ok);
+    return ok;
+  }
+
+  function setVisualLatex(s, latex) {
+    s.syncing = true;
+    s.mq.latex(toMathQuill(latex));
+    s.syncing = false;
+  }
+
+  function setSessionLatex(s, latex) {
+    s.ta.value = latex;
+    setVisualLatex(s, latex);
+    autosize(s.ta);
+    checkLossy(s);
+  }
+
+  function pushFormulaHistory(s) {
+    const value = s.ta.value;
+    if (s.hist[s.histIdx] === value) return;
+    const now = Date.now();
+    if (now - s.histTime < 500 && s.histIdx > 0 && s.histIdx === s.hist.length - 1) {
+      s.hist[s.histIdx] = value;
+    } else {
+      s.hist.splice(s.histIdx + 1);
+      s.hist.push(value);
+      s.histIdx = s.hist.length - 1;
+    }
+    s.histTime = now;
+  }
+
+  function formulaUndo(s, dir) {
+    const idx = s.histIdx + dir;
+    if (idx < 0 || idx >= s.hist.length) return;
+    s.histIdx = idx;
+    setSessionLatex(s, s.hist[idx]);
+    focusSession(s);
+  }
+
+  function focusSession(s) {
+    if (s.lossy || s.lastFocus === 'ta') {
+      s.ta.focus();
+    } else {
+      s.mq.focus();
+    }
+  }
+
+  function openMathEditor(latex = '', target = null) {
+    if (mathSession) closeMathEditor({ caret: target ? false : 'after' });
+    record();
+
+    const wrapper = document.createElement('span');
+    wrapper.className = 'math-editor';
+    wrapper.contentEditable = 'false';
+    wrapper.innerHTML =
+      '<span class="me-visual"></span>' +
+      '<span class="me-preview" hidden></span>' +
+      '<span class="me-note" hidden></span>' +
+      '<textarea class="me-latex" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>';
+
+    if (target && target.parentNode) {
+      target.replaceWith(wrapper);
+    } else {
+      const range = getEditorRange();
+      if (!range.collapsed) range.deleteContents();
+      if (range.startContainer === editor && !editor.querySelector('div')) ensureStructure();
+      range.insertNode(wrapper);
+    }
+
+    const s = {
+      wrapper,
+      visual: $('.me-visual', wrapper),
+      preview: $('.me-preview', wrapper),
+      note: $('.me-note', wrapper),
+      ta: $('.me-latex', wrapper),
+      lossy: false,
+      syncing: false,
+      lastFocus: 'mq',
+      hist: [latex],
+      histIdx: 0,
+      histTime: 0
+    };
+    s.note.textContent = t('lossy');
+    s.ta.placeholder = t('latexPlaceholder');
+
+    s.mq = MQ.MathField(s.visual, {
+      spaceBehavesLikeTab: false,
+      leftRightIntoCmdGoes: 'up',
+      restrictMismatchedBrackets: true,
+      sumStartsWithNEquals: true,
+      supSubsRequireOperand: true,
+      charsThatBreakOutOfSupSub: '+-=<>',
+      autoSubscriptNumerals: false,
+      autoCommands: 'pi theta sqrt sum prod int infty alpha beta gamma delta lambda mu sigma phi omega nthroot',
+      autoOperatorNames: 'sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh ln log lg lim exp max min det arg deg dim gcd ker sup',
+      handlers: {
+        edit: () => {
+          if (s.syncing) return;
+          s.ta.value = s.mq.latex();
+          autosize(s.ta);
+          pushFormulaHistory(s);
+          scheduleSave();
+          updateStats();
+        },
+        moveOutOf: dir => { if (mathSession === s) closeMathEditor({ caret: dir === MQ.L ? 'before' : 'after' }); },
+        deleteOutOf: () => { if (mathSession === s && !s.ta.value.trim()) closeMathEditor({ caret: 'after' }); }
+      }
+    });
+
+    s.ta.addEventListener('input', () => {
+      setVisualLatex(s, s.ta.value);
+      autosize(s.ta);
+      checkLossy(s);
+      pushFormulaHistory(s);
+      scheduleSave();
+      updateStats();
+    });
+    s.ta.addEventListener('focus', () => { s.lastFocus = 'ta'; });
+    s.visual.addEventListener('focusin', () => { s.lastFocus = 'mq'; });
+    s.preview.addEventListener('mousedown', e => { e.preventDefault(); s.ta.focus(); });
+
+    wrapper.addEventListener('keydown', e => onMathKeydown(e, s), true);
+
+    mathSession = s;
+    setSessionLatex(s, latex);
+    if (s.lossy) s.lastFocus = 'ta';
+    updateToolbarMode();
+    updateEmptyState();
+    focusSession(s);
+    if (!s.lossy) s.mq.moveToRightEnd();
+    wrapper.scrollIntoView({ block: 'nearest' });
+    return s;
+  }
+
+  function onMathKeydown(e, s) {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const handled = () => { e.preventDefault(); e.stopPropagation(); };
+
+    if (e.key === 'Escape') { handled(); closeMathEditor({ caret: 'after' }); return; }
+    if (e.key === 'Enter' && !e.shiftKey && !mod && !e.isComposing) { handled(); newFormulaOnNextLine(); return; }
+    if (mod && key === 'e') { handled(); closeMathEditor({ caret: 'after' }); return; }
+    if (mod && !e.shiftKey && key === 'z') { handled(); formulaUndo(s, -1); return; }
+    if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { handled(); formulaUndo(s, 1); return; }
+  }
+
+  function closeMathEditor({ caret = 'after' } = {}) {
+    const s = mathSession;
+    if (!s) return null;
+    mathSession = null;
+    const latex = s.ta.value.trim();
+    let node;
+    if (latex) {
+      node = createFormulaImg(latex);
+    } else {
+      node = document.createTextNode('');
+    }
+    if (s.wrapper.parentNode) s.wrapper.replaceWith(node);
+    updateToolbarMode();
+    if (caret && node.parentNode) placeCaret(node, latex ? caret : 'inside');
+    if (!latex && node.parentNode) {
+      // Keep empty lines visible after removing an empty formula.
+      const block = node.parentNode;
+      if (block !== editor && block.tagName === 'DIV' && !block.textContent && !block.querySelector('img, br')) {
+        block.appendChild(document.createElement('br'));
+      }
+    }
+    contentChanged(false);
+    record();
+    return latex ? node : null;
+  }
+
+  function newFormulaOnNextLine() {
+    const img = closeMathEditor({ caret: 'after' });
+    document.execCommand('insertParagraph');
+    if (img) openMathEditor('');
+    else contentChanged();
+  }
+
+  function openMathEditorAtCaret() {
+    if (mathSession) { closeMathEditor({ caret: 'after' }); return; }
+    const range = getEditorRange();
+    focusEditorAt(range);
+    openMathEditor('');
+  }
+
+  // Close the formula when clicking anywhere outside it (except the toolbar and dialogs).
+  document.addEventListener('mousedown', e => {
+    if (!mathSession) return;
+    if (mathSession.wrapper.contains(e.target)) return;
+    if (e.target.closest('#toolbar, dialog, .toast')) return;
+    closeMathEditor({ caret: false });
+  }, true);
+
+  /* ================= toolbar ================= */
+
+  function insertTextAtCaret(text) {
+    const range = getEditorRange();
+    focusEditorAt(range);
+    document.execCommand('insertText', false, text);
+    contentChanged();
+  }
+
+  function insertIntoTextarea(s, tex) {
+    const ta = s.ta;
+    let start = ta.selectionStart;
+    let end = ta.selectionEnd;
+    if (s.lastFocus !== 'ta' && !s.lossy) { start = end = ta.value.length; }
+    let text = tex;
+    let caretAt = text.indexOf(CARET);
+    if (caretAt >= 0) text = text.replace(CARET, '');
+    else caretAt = text.length;
+    if (/\\[a-zA-Z]+$/.test(text)) {
+      text += ' ';
+      if (caretAt === text.length - 1) caretAt++;
+    }
+    ta.focus();
+    ta.setRangeText(text, start, end, 'end');
+    ta.setSelectionRange(start + caretAt, start + caretAt);
+    s.lastFocus = 'ta';
+    ta.dispatchEvent(new Event('input'));
+  }
+
+  function insertIntoMath(item) {
+    if (!mathSession) {
+      // No formula open: start one at the caret and put the command in it.
+      focusEditorAt(getEditorRange());
+      openMathEditor('');
+    }
+    const s = mathSession;
+    const [method, arg, keys] = item.mq || [];
+    if (!item.mq || s.lossy || s.lastFocus === 'ta' || (method === 'write' && !mathQuillSupports(arg))) {
+      insertIntoTextarea(s, item.tex);
+      return;
+    }
+    const before = s.mq.latex();
+    try {
+      s.mq[method](method === 'write' ? toMathQuill(arg) : arg);
+      if (keys) keys.forEach(k => s.mq.keystroke(k));
+    } catch (err) {
+      console.warn('MathQuill could not insert', arg, err);
+    }
+    if (s.mq.latex() === before) {
+      insertIntoTextarea(s, item.tex);
+      return;
+    }
+    s.mq.focus();
+  }
+
+  function onSymbol(sym) {
+    if (mathSession) insertIntoMath({ mq: ['write', sym.tex], tex: sym.tex });
+    else insertTextAtCaret(sym.c);
+  }
+
+  function symbolButton(sym) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sym';
+    b.textContent = sym.c;
+    b.title = sym.tex;
+    b.addEventListener('click', () => onSymbol(sym));
+    return b;
+  }
+
+  function buildToolbar() {
+    popularChars.innerHTML = '';
+    allChars.innerHTML = '';
+    window.ME_SYMBOL_GROUPS.forEach(group => {
+      const section = document.createElement('section');
+      section.className = 'char-group';
+      const h = document.createElement('h3');
+      h.className = 'char-group-title';
+      h.dataset.group = group.id;
+      section.appendChild(h);
+      const list = document.createElement('div');
+      list.className = 'chars';
+      group.chars.forEach(sym => {
+        list.appendChild(symbolButton(sym));
+        if (sym.pop) popularChars.appendChild(symbolButton(sym));
+      });
+      section.appendChild(list);
+      allChars.appendChild(section);
+    });
+
+    commandRow.innerHTML = '';
+    window.ME_COMMANDS.forEach(cmd => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cmd';
+      b.title = cmd.tex.replace(CARET, '');
+      b.textContent = cmd.tex.replace(CARET, '').replace(/\{\}/g, '{ }');
+      b.addEventListener('click', () => insertIntoMath(cmd));
+      commandRow.appendChild(b);
+      whenMathJaxReady()
+        .then(() => window.MathJax.tex2svgPromise(cmd.label, { display: false }))
+        .then(node => {
+          const svg = node.querySelector('svg');
+          if (!svg) return;
+          b.textContent = '';
+          b.appendChild(svg);
+          b.classList.add('rendered');
+        })
+        .catch(() => {});
+    });
+  }
+
+  // Keep focus (and the caret) where it is when pressing toolbar buttons.
+  toolbar.addEventListener('mousedown', e => {
+    if (e.target.closest('button')) e.preventDefault();
+  });
+
+  moreButton.addEventListener('click', () => {
+    allChars.hidden = !allChars.hidden;
+    moreButton.setAttribute('aria-expanded', String(!allChars.hidden));
+    moreButton.textContent = allChars.hidden ? t('more') : t('less');
+  });
+
+  $('#btn-insert-math').addEventListener('click', openMathEditorAtCaret);
+
+  function updateToolbarMode() {
+    document.body.classList.toggle('math-mode', !!mathSession);
+  }
+
+  /* ================= editor events ================= */
+
+  editor.addEventListener('keydown', e => {
+    if (inMathEditor(e.target)) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (mod && key === 'e') { e.preventDefault(); openMathEditorAtCaret(); return; }
+    if (mod && !e.shiftKey && key === 'z') { e.preventDefault(); undo(); return; }
+    if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { e.preventDefault(); redo(); return; }
+  });
+
+  editor.addEventListener('input', e => {
+    if (inMathEditor(e.target)) return;
+    if (ensureStructure()) placeCaret(editor.firstChild, 'inside');
+    contentChanged();
+  });
+
+  editor.addEventListener('click', e => {
+    const img = e.target.closest && e.target.closest('img.math');
+    if (!img || !editor.contains(img) || inMathEditor(img)) return;
+    e.preventDefault();
+    openMathEditor(img.dataset.latex || img.alt || '', img);
+  });
+
+  // Copy & cut: plain text gets $…$ around formulas so it can be pasted elsewhere.
+  function onCopy(e, cut) {
+    if (inMathEditor(e.target)) return;
+    const sel = window.getSelection();
+    if (!sel.rangeCount || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return;
+    const holder = document.createElement('div');
+    holder.appendChild(range.cloneContents());
+    $$('.math-editor', holder).forEach(w => w.remove());
+    e.clipboardData.setData('text/plain', window.ME_LATEX.linesToPlainText(window.ME_LATEX.docToLines(holder)));
+    e.clipboardData.setData('text/html', holder.innerHTML);
+    e.preventDefault();
+    if (cut) { document.execCommand('delete'); contentChanged(); }
+  }
+  editor.addEventListener('copy', e => onCopy(e, false));
+  editor.addEventListener('cut', e => onCopy(e, true));
+
+  function tokensToHtml(tokens) {
+    return tokens.map(tok => {
+      if (tok.type === 'math') {
+        const l = escapeHtml(tok.latex);
+        return '<img class="math" data-latex="' + l + '" alt="' + l + '">';
+      }
+      if (tok.type === 'image') return '<img class="pasted" src="' + escapeHtml(tok.src) + '" alt="">';
+      let html = escapeHtml(tok.text);
+      if (tok.u) html = '<u>' + html + '</u>';
+      if (tok.i) html = '<i>' + html + '</i>';
+      if (tok.b) html = '<b>' + html + '</b>';
+      return html;
+    }).join('');
+  }
+
+  // Returns one HTML string per line.
+  function plainTextToHtmlLines(text) {
+    return text.replace(/\r\n?/g, '\n').split('\n').map(line =>
+      window.ME_LATEX.splitTextAndMath(line).map(part =>
+        part.type === 'math'
+          ? tokensToHtml([part])
+          : escapeHtml(part.text).replace(/\t/g, '    ')
+      ).join('')
+    );
+  }
+
+  function sanitizedHtmlLines(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const lines = window.ME_LATEX.docToLines(doc.body);
+    return lines.map(line => tokensToHtml(line.filter(tok => tok.type !== 'image' || /^data:image\//.test(tok.src))));
+  }
+
+  // Inserts each line at the caret and splits paragraphs between them, so lines stay as <div>s.
+  function insertHtmlAtCaret(htmlLines) {
+    if (!Array.isArray(htmlLines)) htmlLines = [htmlLines];
+    const range = getEditorRange();
+    focusEditorAt(range);
+    htmlLines.forEach((html, i) => {
+      if (i > 0) document.execCommand('insertParagraph');
+      if (html) document.execCommand('insertHTML', false, html);
+    });
+    refreshFormulas(true);
+    contentChanged();
+  }
+
+  editor.addEventListener('paste', e => {
+    if (inMathEditor(e.target)) return;
+    const data = e.clipboardData;
+    if (!data) return;
+    const files = Array.from(data.files || []).filter(f => /^image\//.test(f.type));
+    if (files.length) {
+      e.preventDefault();
+      files.forEach(insertImageFile);
+      return;
+    }
+    const html = data.getData('text/html');
+    if (html && /data-latex=/.test(html)) {
+      e.preventDefault();
+      insertHtmlAtCaret(sanitizedHtmlLines(html));
+      return;
+    }
+    const text = data.getData('text/plain');
+    if (text) {
+      e.preventDefault();
+      insertHtmlAtCaret(plainTextToHtmlLines(text));
+    }
+  });
+
+  editor.addEventListener('dragover', e => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0) e.preventDefault();
+  });
+  editor.addEventListener('drop', e => {
+    const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(f => /^image\//.test(f.type));
+    if (!files.length) return;
+    e.preventDefault();
+    let range = null;
+    if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(e.clientX, e.clientY);
+    else if (document.caretPositionFromPoint) {
+      const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
+      if (pos) { range = document.createRange(); range.setStart(pos.offsetNode, pos.offset); }
+    }
+    if (range && editor.contains(range.startContainer)) savedRange = range;
+    files.forEach(insertImageFile);
+  });
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = src;
+    });
+  }
+
+  async function insertImageFile(file) {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = reject;
+      fr.readAsDataURL(file);
+    });
+    let src = dataUrl;
+    try {
+      const img = await loadImage(dataUrl);
+      const MAX = 1400;
+      const keep = /^image\/(png|jpeg)$/.test(file.type) && img.naturalWidth <= MAX;
+      if (!keep) {
+        const scale = Math.min(1, MAX / img.naturalWidth);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.naturalWidth * scale);
+        canvas.height = Math.round(img.naturalHeight * scale);
+        const ctx = canvas.getContext('2d');
+        if (file.type === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        src = file.type === 'image/jpeg' ? canvas.toDataURL('image/jpeg', 0.9) : canvas.toDataURL('image/png');
+      }
+    } catch (err) {
+      console.warn('Image could not be processed', err);
+    }
+    insertHtmlAtCaret('<img class="pasted" src="' + src + '" alt="">');
+  }
+
+  titleInput.addEventListener('input', () => contentChanged());
+  titleInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const r = document.createRange();
+      ensureStructure();
+      r.setStart(editor.firstChild, 0);
+      r.collapse(true);
+      focusEditorAt(r);
+    }
+  });
+
+  document.addEventListener('keydown', e => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (key === 's') { e.preventDefault(); openLatexDialog(); return; }
+    if (key === 'e' && !editor.contains(e.target)) { e.preventDefault(); openMathEditorAtCaret(); return; }
+    if (key === 'p') closeMathEditor({ caret: false });
+  });
+
+  /* ================= LaTeX export ================= */
+
+  let latexExport = null;
+
+  function buildLatexExport() {
+    const lines = window.ME_LATEX.docToLines(editor);
+    const images = [];
+    const editorWidth = editor.clientWidth || 700;
+    const result = window.ME_LATEX.toLatexDocument({
+      title: titleInput.value,
+      lines,
+      generatedBy: t('texGenerated'),
+      cjkNote: t('texCjkNote'),
+      imageName(tok) {
+        const m = /^data:image\/(png|jpe?g|gif|webp)[^,]*,/.exec(tok.src);
+        if (!m) return null;
+        const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+        const path = 'images/image-' + (images.length + 1) + '.' + ext;
+        images.push({ path, src: tok.src });
+        const shown = tok.el ? tok.el.getBoundingClientRect().width : 0;
+        const ratio = shown ? Math.min(1, shown / editorWidth) : 0.8;
+        return { path, width: ratio.toFixed(2) };
+      }
+    });
+    return { tex: result.tex, images };
+  }
+
+  function openLatexDialog() {
+    latexExport = buildLatexExport();
+    const dialog = $('#latex-dialog');
+    $('#latex-output').value = latexExport.tex;
+    const hasImages = latexExport.images.length > 0;
+    $('#latex-images-hint').hidden = !hasImages;
+    $('#btn-download-tex').textContent = hasImages ? t('downloadZip') : t('download');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (err) {
+      const ta = $('#latex-output');
+      ta.focus();
+      ta.select();
+      document.execCommand('copy');
+    }
+    toast(t('copied'));
+  }
+
+  async function downloadLatex() {
+    if (!latexExport) latexExport = buildLatexExport();
+    const base = fileBaseName();
+    if (!latexExport.images.length) {
+      downloadBlob(new Blob([latexExport.tex], { type: 'application/x-tex;charset=utf-8' }), base + '.tex');
+      return;
+    }
+    try {
+      await loadScript(LIBS.jszip);
+      const zip = new window.JSZip();
+      zip.file(base + '.tex', latexExport.tex);
+      latexExport.images.forEach(img => {
+        zip.file(img.path, img.src.slice(img.src.indexOf(',') + 1), { base64: true });
+      });
+      const blob = await zip.generateAsync({ type: 'blob' });
+      downloadBlob(blob, base + '.zip');
+    } catch (err) {
+      toast(err.message || t('libFailed'), true);
+    }
+  }
+
+  $('#btn-latex').addEventListener('click', openLatexDialog);
+  $('#btn-copy-tex').addEventListener('click', () => copyText($('#latex-output').value));
+  $('#btn-download-tex').addEventListener('click', downloadLatex);
+  $$('[data-close]').forEach(btn => btn.addEventListener('click', () => btn.closest('dialog').close()));
+  $$('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
+
+  /* ================= open .tex ================= */
+
+  $('#btn-open').addEventListener('click', () => $('#file-open').click());
+  $('#file-open').addEventListener('change', async e => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = window.ME_LATEX.parseDocument(text, t('imageSkipped'));
+      if (mathSession) closeMathEditor({ caret: false });
+      record();
+      loadLines(parsed.title, parsed.lines);
+      record();
+      saveNow();
+      toast(t('opened', { name: file.name }));
+    } catch (err) {
+      console.error(err);
+      toast(t('openFailed'), true);
+    }
+  });
+
+  function loadLines(title, lines) {
+    titleInput.value = title || '';
+    const html = lines.map(line => '<div>' + (line.length ? tokensToHtml(line) : '<br>') + '</div>').join('');
+    editor.innerHTML = html || '<div><br></div>';
+    refreshFormulas();
+    contentChanged(false);
+    focusEditorAt(endOfDocumentRange());
+  }
+
+  /* ================= new document ================= */
+
+  $('#btn-new').addEventListener('click', () => {
+    if (!window.confirm(t('confirmNew'))) return;
+    if (mathSession) closeMathEditor({ caret: false });
+    record();
+    titleInput.value = '';
+    editor.innerHTML = '<div><br></div>';
+    contentChanged(false);
+    record();
+    saveNow();
+    titleInput.focus();
+  });
+
+  /* ================= PDF & print ================= */
+
+  function buildPrintable() {
+    const lines = window.ME_LATEX.docToLines(editor);
+    const page = document.createElement('div');
+    page.className = 'pdf-page';
+    const title = titleInput.value.trim();
+    if (title) {
+      const h = document.createElement('h1');
+      h.textContent = title;
+      page.appendChild(h);
+    }
+    lines.forEach(line => {
+      const div = document.createElement('div');
+      div.className = 'pl';
+      if (!line.length) div.innerHTML = '&nbsp;';
+      line.forEach(tok => {
+        if (tok.type === 'text') {
+          let node = document.createTextNode(tok.text);
+          if (tok.u) { const u = document.createElement('u'); u.appendChild(node); node = u; }
+          if (tok.i) { const i = document.createElement('i'); i.appendChild(node); node = i; }
+          if (tok.b) { const b = document.createElement('b'); b.appendChild(node); node = b; }
+          div.appendChild(node);
+        } else if (tok.type === 'math') {
+          const img = document.createElement('img');
+          img.className = 'math';
+          const cached = tok.el;
+          if (cached && cached.getAttribute('src')) {
+            img.src = cached.src;
+            img.style.cssText = cached.style.cssText;
+          } else {
+            renderLatex(tok.latex).then(r => applyRender(img, r));
+          }
+          div.appendChild(img);
+        } else if (tok.type === 'image') {
+          const img = document.createElement('img');
+          img.className = 'pasted';
+          img.src = tok.src;
+          if (tok.el && editor.clientWidth) {
+            const ratio = Math.min(1, tok.el.getBoundingClientRect().width / editor.clientWidth);
+            img.style.width = (ratio * 100).toFixed(1) + '%';
+          }
+          div.appendChild(img);
+        }
+      });
+      page.appendChild(div);
+    });
+    return page;
+  }
+
+  let pdfBusy = false;
+  async function exportPdf() {
+    if (pdfBusy) return;
+    pdfBusy = true;
+    const button = $('#btn-pdf');
+    button.disabled = true;
+    if (mathSession) closeMathEditor({ caret: false });
+    toast(t('pdfWorking'));
+    try {
+      await Promise.all([loadScript(LIBS.html2pdf), refreshFormulas(true)]);
+      const page = buildPrintable();
+      await Promise.all($$('img', page).map(img => (img.complete && img.naturalWidth) ? null : new Promise(res => { img.onload = img.onerror = res; })));
+      await window.html2pdf().set({
+        margin: [16, 16, 16, 16],
+        filename: fileBaseName() + '.pdf',
+        image: { type: 'jpeg', quality: 0.96 },
+        html2canvas: { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false },
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+        pagebreak: { mode: ['css'], avoid: ['.pl', 'h1'] }
+      }).from(page).save();
+      toast(t('pdfDone'));
+    } catch (err) {
+      console.error(err);
+      toast(t('pdfFailed', { msg: (err && err.message) || err }), true);
+    } finally {
+      pdfBusy = false;
+      button.disabled = false;
+    }
+  }
+
+  $('#btn-pdf').addEventListener('click', exportPdf);
+  $('#btn-print').addEventListener('click', () => {
+    if (mathSession) closeMathEditor({ caret: false });
+    window.print();
+  });
+  window.addEventListener('beforeprint', () => { if (mathSession) closeMathEditor({ caret: false }); });
+
+  /* ================= help & language ================= */
+
+  function buildHelp() {
+    $('#help-intro').textContent = t('helpIntro');
+    $('#help-save').textContent = t('helpSave');
+    const tbody = $('#help-rows');
+    tbody.innerHTML = '';
+    t('helpRows').forEach(([keys, desc]) => {
+      const tr = document.createElement('tr');
+      const th = document.createElement('th');
+      keys.split(/\s+\/\s+|\s{2,}/).forEach((part, i) => {
+        if (i) th.appendChild(document.createTextNode(' / '));
+        const kbd = document.createElement('kbd');
+        kbd.textContent = part;
+        th.appendChild(kbd);
+      });
+      const td = document.createElement('td');
+      td.textContent = desc;
+      tr.append(th, td);
+      tbody.appendChild(tr);
+    });
+  }
+
+  $('#btn-help').addEventListener('click', () => $('#help-dialog').showModal());
+  $('#lang-select').addEventListener('change', e => {
+    lang = window.ME_I18N[e.target.value] ? e.target.value : 'zh';
+    store.set(LANG_KEY, lang);
+    applyI18n();
+  });
+
+  window.addEventListener('beforeunload', () => saveNow());
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+
+  /* ================= start ================= */
+
+  function loadSaved() {
+    const raw = store.get(STORAGE_KEY);
+    if (!raw) return false;
+    try {
+      const doc = JSON.parse(raw);
+      titleInput.value = doc.title || '';
+      editor.innerHTML = doc.html || '';
+      ensureStructure();
+      refreshFormulas();
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  buildToolbar();
+  if (!loadSaved()) editor.innerHTML = '<div><br></div>';
+  applyI18n();
+  updateToolbarMode();
+  updateEmptyState();
+  record();
+  statusEl.textContent = '';
+  editor.focus({ preventScroll: true });
+  focusEditorAt(endOfDocumentRange());
+
+  // For debugging in the browser console.
+  window.mathEditor = {
+    get session() { return mathSession; },
+    toLatex: () => buildLatexExport().tex,
+    buildPrintable,
+    history,
+    openMathEditor,
+    closeMathEditor
+  };
+})();

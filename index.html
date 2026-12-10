@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>数学编辑器</title>
+  <meta name="description" content="在浏览器里写数学：文字与公式混排，公式支持可视化与 LaTeX 两种输入，可保存为 LaTeX 或 PDF。">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232457c5'/%3E%3Ctext x='32' y='46' font-size='40' text-anchor='middle' fill='white' font-family='Georgia,serif'%3E%E2%88%91%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/mathquill/0.10.1/mathquill.css">
+  <link rel="stylesheet" href="css/style.css">
+  <script>
+    window.MathJax = {
+      tex: { packages: { '[+]': ['ams'] } },
+      svg: { fontCache: 'none' },
+      startup: { typeset: false }
+    };
+  </script>
+  <script async src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg-full.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">∑</span>
+      <span class="brand-name" data-i18n="appName">数学编辑器</span>
+    </div>
+    <nav class="actions">
+      <button type="button" id="btn-new" class="btn" data-i18n="new">新建</button>
+      <button type="button" id="btn-open" class="btn" data-i18n="open">打开 .tex</button>
+      <input type="file" id="file-open" accept=".tex,.txt,text/plain,application/x-tex" hidden>
+      <span class="sep" aria-hidden="true"></span>
+      <button type="button" id="btn-latex" class="btn primary" data-i18n="saveTex">保存 LaTeX</button>
+      <button type="button" id="btn-pdf" class="btn primary" data-i18n="exportPdf">导出 PDF</button>
+      <button type="button" id="btn-print" class="btn" data-i18n="print">打印</button>
+      <span class="sep" aria-hidden="true"></span>
+      <select id="lang-select" class="lang" aria-label="Language">
+        <option value="zh">中文</option>
+        <option value="fi">Suomi</option>
+        <option value="en">English</option>
+      </select>
+      <button type="button" id="btn-help" class="btn icon" data-i18n-title="help">?</button>
+    </nav>
+  </header>
+
+  <div id="toolbar" class="toolbar">
+    <div class="tb-row">
+      <button type="button" id="btn-insert-math" class="insert-math">
+        <span class="sigma" aria-hidden="true">Σ</span>
+        <span data-i18n="insertMath">插入公式</span>
+        <kbd>Ctrl+E</kbd>
+      </button>
+      <div id="popular-chars" class="chars popular"></div>
+      <button type="button" id="btn-more" class="more" aria-expanded="false" aria-controls="all-chars">更多符号</button>
+    </div>
+    <div id="all-chars" class="tb-panel" hidden></div>
+    <div id="math-commands" class="tb-row commands"></div>
+  </div>
+
+  <main class="workspace">
+    <article class="paper">
+      <input id="doc-title" class="doc-title" type="text" autocomplete="off" spellcheck="false">
+      <div id="editor" class="editor" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true"></div>
+    </article>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status"></span>
+    <span id="stats"></span>
+  </footer>
+
+  <dialog id="latex-dialog" class="dialog wide">
+    <header class="dialog-head">
+      <h2 data-i18n="latexTitle">LaTeX 源码</h2>
+      <button type="button" class="btn icon" data-close data-i18n-title="close">✕</button>
+    </header>
+    <p class="hint" data-i18n="latexHint"></p>
+    <p class="hint" id="latex-images-hint" data-i18n="latexImagesHint" hidden></p>
+    <textarea id="latex-output" class="latex-output" readonly spellcheck="false"></textarea>
+    <footer class="dialog-foot">
+      <button type="button" id="btn-copy-tex" class="btn" data-i18n="copy">复制</button>
+      <button type="button" id="btn-download-tex" class="btn primary" data-i18n="download">下载 .tex</button>
+    </footer>
+  </dialog>
+
+  <dialog id="help-dialog" class="dialog">
+    <header class="dialog-head">
+      <h2 data-i18n="helpTitle">使用说明</h2>
+      <button type="button" class="btn icon" data-close data-i18n-title="close">✕</button>
+    </header>
+    <p id="help-intro"></p>
+    <table class="help-table"><tbody id="help-rows"></tbody></table>
+    <p id="help-save" class="hint"></p>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mathquill/0.10.1/mathquill.min.js"></script>
+  <script src="js/i18n.js"></script>
+  <script src="js/symbols.js"></script>
+  <script src="js/latex.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
