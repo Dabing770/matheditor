@@ -17,6 +17,16 @@
     set(key, value) { try { localStorage.setItem(key, value); return true; } catch (e) { return false; } }
   };
 
+  /* Where exported files go. Chrome and Edge let a page keep a folder handle and
+     write into it; other browsers can only download. */
+  const SETTINGS_KEY = 'matheditor.settings.v1';
+  const canPickFolder = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
+  const canPickFile = window.isSecureContext && typeof window.showSaveFilePicker === 'function';
+  const settings = { useFolder: false, askEachTime: false };
+  try { Object.assign(settings, JSON.parse(store.get(SETTINGS_KEY) || '{}')); } catch (e) { /* keep defaults */ }
+  let saveFolder = null; // FileSystemDirectoryHandle, kept in IndexedDB
+  const savedThisSession = new Set(); // names already written to the folder, so re-saving does not ask again
+
   /* ================= i18n ================= */
 
   let lang = store.get(LANG_KEY);
@@ -43,6 +53,7 @@
     buildHelp();
     updateStats();
     if (mathSession) mathSession.note.textContent = t('lossy');
+    renderSettings();
   }
 
   /* ================= elements ================= */
@@ -95,6 +106,148 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  /* ================= save location ================= */
+
+  const FILE_TYPES = {
+    pdf: { description: 'PDF', mime: 'application/pdf', ext: '.pdf' },
+    tex: { description: 'LaTeX', mime: 'application/x-tex', ext: '.tex' },
+    zip: { description: 'ZIP', mime: 'application/zip', ext: '.zip' }
+  };
+
+  // Folder handles cannot be stored in localStorage, so they go to IndexedDB.
+  const handleStore = {
+    db: null,
+    open() {
+      if (!this.db) {
+        this.db = new Promise((resolve, reject) => {
+          const req = indexedDB.open('matheditor', 1);
+          req.onupgradeneeded = () => req.result.createObjectStore('handles');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+      return this.db;
+    },
+    async run(mode, fn) {
+      const db = await this.open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('handles', mode);
+        const req = fn(tx.objectStore('handles'));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    get(key) { return this.run('readonly', st => st.get(key)); },
+    set(key, value) { return this.run('readwrite', st => st.put(value, key)); }
+  };
+
+  function saveSettings() { store.set(SETTINGS_KEY, JSON.stringify(settings)); }
+
+  function activeFolder() { return settings.useFolder && saveFolder ? saveFolder : null; }
+
+  async function folderPermission(dir) {
+    const opts = { mode: 'readwrite' };
+    try {
+      if ((await dir.queryPermission(opts)) === 'granted') return true;
+      return (await dir.requestPermission(opts)) === 'granted';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function writeFile(fileHandle, blob) {
+    const w = await fileHandle.createWritable();
+    try {
+      await w.write(blob);
+      await w.close();
+    } catch (err) {
+      try { await w.abort(); } catch (e) { /* already closed */ }
+      throw err;
+    }
+  }
+
+  /*
+   * Decide where a file goes. Call it first in a click handler: the save window and
+   * the permission prompt both need the click that started the save.
+   * Resolves to null when the person cancels, otherwise to { write(blob) }, whose
+   * promise gives the message to show.
+   */
+  async function chooseSaveTarget(filename, kind) {
+    const type = FILE_TYPES[kind];
+    const folder = activeFolder();
+
+    if (settings.askEachTime && canPickFile) {
+      const opts = { suggestedName: filename, types: [{ description: type.description, accept: { [type.mime]: [type.ext] } }] };
+      if (folder) opts.startIn = folder; else opts.id = 'matheditor-save';
+      let fileHandle;
+      try {
+        fileHandle = await window.showSaveFilePicker(opts);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return null;
+        throw err;
+      }
+      return { write: blob => writeFile(fileHandle, blob).then(() => t('savedTo', { path: fileHandle.name })) };
+    }
+
+    if (folder) {
+      if (await folderPermission(folder)) {
+        let exists = false;
+        try { await folder.getFileHandle(filename); exists = true; } catch (e) { /* not there yet */ }
+        if (exists && !savedThisSession.has(filename) &&
+            !window.confirm(t('replaceFile', { name: filename, folder: folder.name }))) return null;
+        return {
+          write: async blob => {
+            try {
+              const fileHandle = await folder.getFileHandle(filename, { create: true });
+              await writeFile(fileHandle, blob);
+            } catch (err) {
+              throw new Error(t('writeFailed', { folder: folder.name, msg: (err && err.message) || err }));
+            }
+            savedThisSession.add(filename);
+            return t('savedTo', { path: folder.name + '/' + filename });
+          }
+        };
+      }
+      return { write: blob => { downloadBlob(blob, filename); return Promise.resolve(t('folderDenied')); } };
+    }
+
+    return { write: blob => { downloadBlob(blob, filename); return Promise.resolve(null); } };
+  }
+
+  function renderSettings() {
+    const select = $('#save-location');
+    const current = activeFolder();
+    select.innerHTML = '';
+    const add = (value, text) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = text;
+      select.appendChild(o);
+    };
+    add('downloads', t('downloadsFolder'));
+    if (saveFolder) add('folder', saveFolder.name);
+    if (canPickFolder) add('choose', t('chooseFolder'));
+    select.value = current ? 'folder' : 'downloads';
+    select.disabled = !canPickFolder;
+
+    const ask = $('#ask-each-time');
+    ask.checked = canPickFile && !!settings.askEachTime;
+    $('#ask-row').hidden = !canPickFile;
+
+    let hint;
+    if (!canPickFolder && !canPickFile) hint = t('hintUnsupported');
+    else if (ask.checked) hint = current ? t('hintAskFolder', { name: current.name }) : t('hintAskLast');
+    else if (current) hint = t('hintFolder', { name: current.name });
+    else hint = t('hintDownloads');
+    $('#save-hint').textContent = hint;
+  }
+
+  async function loadSaveFolder() {
+    if (!canPickFolder) return;
+    try { saveFolder = (await handleStore.get('saveFolder')) || null; } catch (e) { saveFolder = null; }
+    renderSettings();
   }
 
   function fileBaseName() {
@@ -435,7 +588,7 @@
 
   function autosize(ta) {
     ta.style.height = 'auto';
-    ta.style.height = ta.scrollHeight + 'px';
+    ta.style.height = (ta.scrollHeight + ta.offsetHeight - ta.clientHeight) + 'px';
   }
 
   function updatePreview(s) {
@@ -539,7 +692,8 @@
       '<span class="me-visual"></span>' +
       '<span class="me-preview" hidden></span>' +
       '<span class="me-note" hidden></span>' +
-      '<textarea class="me-latex" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>';
+      '<textarea class="me-latex" rows="1" aria-label="LaTeX" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>' +
+      '<span class="me-tag" aria-hidden="true">LaTeX</span>';
 
     if (target && target.parentNode) {
       target.replaceWith(wrapper);
@@ -749,6 +903,13 @@
     popularChars.innerHTML = '';
     allChars.innerHTML = '';
     window.ME_SYMBOL_GROUPS.forEach(group => {
+      // A thin divider between the groups in the short list.
+      if (popularChars.childElementCount && group.chars.some(sym => sym.pop)) {
+        const sep = document.createElement('span');
+        sep.className = 'tb-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        popularChars.appendChild(sep);
+      }
       const section = document.createElement('section');
       section.className = 'char-group';
       const h = document.createElement('h3');
@@ -1041,21 +1202,26 @@
   async function downloadLatex() {
     if (!latexExport) latexExport = buildLatexExport();
     const base = fileBaseName();
-    if (!latexExport.images.length) {
-      downloadBlob(new Blob([latexExport.tex], { type: 'application/x-tex;charset=utf-8' }), base + '.tex');
-      return;
-    }
+    const asZip = latexExport.images.length > 0;
     try {
-      await loadScript(LIBS.jszip);
-      const zip = new window.JSZip();
-      zip.file(base + '.tex', latexExport.tex);
-      latexExport.images.forEach(img => {
-        zip.file(img.path, img.src.slice(img.src.indexOf(',') + 1), { base64: true });
-      });
-      const blob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(blob, base + '.zip');
+      const target = await chooseSaveTarget(base + (asZip ? '.zip' : '.tex'), asZip ? 'zip' : 'tex');
+      if (!target) return;
+      let blob;
+      if (!asZip) {
+        blob = new Blob([latexExport.tex], { type: 'application/x-tex;charset=utf-8' });
+      } else {
+        await loadScript(LIBS.jszip);
+        const zip = new window.JSZip();
+        zip.file(base + '.tex', latexExport.tex);
+        latexExport.images.forEach(img => {
+          zip.file(img.path, img.src.slice(img.src.indexOf(',') + 1), { base64: true });
+        });
+        blob = await zip.generateAsync({ type: 'blob' });
+      }
+      const message = await target.write(blob);
+      if (message) toast(message);
     } catch (err) {
-      toast(err.message || t('libFailed'), true);
+      toast((err && err.message) || t('libFailed'), true);
     }
   }
 
@@ -1163,24 +1329,35 @@
   let pdfBusy = false;
   async function exportPdf() {
     if (pdfBusy) return;
+    if (mathSession) closeMathEditor({ caret: false });
+    const filename = fileBaseName() + '.pdf';
+    let target;
+    try {
+      target = await chooseSaveTarget(filename, 'pdf');
+    } catch (err) {
+      toast(t('pdfFailed', { msg: (err && err.message) || err }), true);
+      return;
+    }
+    if (!target) return;
+
     pdfBusy = true;
     const button = $('#btn-pdf');
     button.disabled = true;
-    if (mathSession) closeMathEditor({ caret: false });
     toast(t('pdfWorking'));
     try {
       await Promise.all([loadScript(LIBS.html2pdf), refreshFormulas(true)]);
       const page = buildPrintable();
       await Promise.all($$('img', page).map(img => (img.complete && img.naturalWidth) ? null : new Promise(res => { img.onload = img.onerror = res; })));
-      await window.html2pdf().set({
+      const blob = await window.html2pdf().set({
         margin: [16, 16, 16, 16],
-        filename: fileBaseName() + '.pdf',
+        filename,
         image: { type: 'jpeg', quality: 0.96 },
         html2canvas: { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
         pagebreak: { mode: ['css'], avoid: ['.pl', 'h1'] }
-      }).from(page).save();
-      toast(t('pdfDone'));
+      }).from(page).outputPdf('blob');
+      const message = await target.write(blob);
+      toast(message || t('pdfDone'));
     } catch (err) {
       console.error(err);
       toast(t('pdfFailed', { msg: (err && err.message) || err }), true);
@@ -1221,6 +1398,35 @@
   }
 
   $('#btn-help').addEventListener('click', () => $('#help-dialog').showModal());
+  $('#btn-settings').addEventListener('click', () => {
+    renderSettings();
+    $('#settings-dialog').showModal();
+  });
+
+  $('#save-location').addEventListener('change', async e => {
+    const value = e.target.value;
+    if (value === 'choose') {
+      try {
+        const dir = await window.showDirectoryPicker({ id: 'matheditor-folder', mode: 'readwrite', startIn: saveFolder || 'documents' });
+        saveFolder = dir;
+        settings.useFolder = true;
+        savedThisSession.clear();
+        try { await handleStore.set('saveFolder', dir); } catch (err) { /* works for this visit only */ }
+      } catch (err) {
+        if (!err || err.name !== 'AbortError') toast((err && err.message) || String(err), true);
+      }
+    } else {
+      settings.useFolder = value === 'folder';
+    }
+    saveSettings();
+    renderSettings();
+  });
+
+  $('#ask-each-time').addEventListener('change', e => {
+    settings.askEachTime = e.target.checked;
+    saveSettings();
+    renderSettings();
+  });
   $('#lang-select').addEventListener('change', e => {
     lang = window.ME_I18N[e.target.value] ? e.target.value : 'zh';
     store.set(LANG_KEY, lang);
@@ -1250,6 +1456,7 @@
   buildToolbar();
   if (!loadSaved()) editor.innerHTML = '<div><br></div>';
   applyI18n();
+  loadSaveFolder();
   updateToolbarMode();
   updateEmptyState();
   record();
