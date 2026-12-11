@@ -501,7 +501,7 @@
     const clone = editor.cloneNode(true);
     const wrapper = clone.querySelector('.math-editor');
     if (wrapper) {
-      const latex = mathSession ? mathSession.ta.value.trim() : '';
+      const latex = mathSession ? window.ME_LATEX.trimLatex(mathSession.ta.value) : '';
       if (latex) {
         const img = document.createElement('img');
         img.className = 'math';
@@ -638,6 +638,11 @@
     return ok;
   }
 
+  // The visual editor's LaTeX, with no-break spaces written as "\ " (as digabi does).
+  function visualLatex(s) {
+    return s.mq.latex().replace(/\u00a0/g, '\\ ');
+  }
+
   function setVisualLatex(s, latex) {
     s.syncing = true;
     s.mq.latex(toMathQuill(latex));
@@ -720,27 +725,19 @@
     s.note.textContent = t('lossy');
     s.ta.placeholder = t('latexPlaceholder');
 
+    // Same as digabi/rich-text-editor: MathQuill's default options, only edit (and enter) handlers.
+    // So + - = stay inside a power until → is pressed, "pi" is not turned into π, and the arrow
+    // keys never leave the formula (Esc, Tab or a click outside closes it).
     s.mq = MQ.MathField(s.visual, {
-      spaceBehavesLikeTab: false,
-      leftRightIntoCmdGoes: 'up',
-      restrictMismatchedBrackets: true,
-      sumStartsWithNEquals: true,
-      supSubsRequireOperand: true,
-      charsThatBreakOutOfSupSub: '+-=<>',
-      autoSubscriptNumerals: false,
-      autoCommands: 'pi theta sqrt sum prod int infty alpha beta gamma delta lambda mu sigma phi omega nthroot',
-      autoOperatorNames: 'sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh ln log lg lim exp max min det arg deg dim gcd ker sup',
       handlers: {
         edit: () => {
           if (s.syncing) return;
-          s.ta.value = s.mq.latex();
+          s.ta.value = visualLatex(s);
           autosize(s.ta);
           pushFormulaHistory(s);
           scheduleSave();
           updateStats();
-        },
-        moveOutOf: dir => { if (mathSession === s) closeMathEditor({ caret: dir === MQ.L ? 'before' : 'after' }); },
-        deleteOutOf: () => { if (mathSession === s && !s.ta.value.trim()) closeMathEditor({ caret: 'after' }); }
+        }
       }
     });
 
@@ -775,7 +772,17 @@
     const handled = () => { e.preventDefault(); e.stopPropagation(); };
 
     if (e.key === 'Escape') { handled(); closeMathEditor({ caret: 'after' }); return; }
-    if (e.key === 'Enter' && !e.shiftKey && !mod && !e.isComposing) { handled(); newFormulaOnNextLine(); return; }
+    // As in digabi: Shift+Tab in the visual editor closes the formula before it, Tab in the LaTeX box after it.
+    if (e.key === 'Tab' && !mod) {
+      if (e.shiftKey && !e.target.closest('.me-latex')) { handled(); closeMathEditor({ caret: 'before' }); return; }
+      if (!e.shiftKey && e.target.closest('.me-latex')) { handled(); closeMathEditor({ caret: 'after' }); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !mod && !e.isComposing) {
+      // As in digabi: Enter is a line break in the LaTeX box, and in the visual editor it first finishes
+      // a half-typed \command (\intsub becomes \bigg/…); only then does it start a new formula.
+      if (e.target.closest('.me-latex') || s.visual.querySelector('.mq-latex-command-input')) return;
+      handled(); newFormulaOnNextLine(); return;
+    }
     if (mod && key === 'e') { handled(); closeMathEditor({ caret: 'after' }); return; }
     if (mod && !e.shiftKey && key === 'z') { handled(); formulaUndo(s, -1); return; }
     if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { handled(); formulaUndo(s, 1); return; }
@@ -785,7 +792,7 @@
     const s = mathSession;
     if (!s) return null;
     mathSession = null;
-    const latex = s.ta.value.trim();
+    const latex = window.ME_LATEX.trimLatex(s.ta.value);
     let node;
     if (latex) {
       node = createFormulaImg(latex);
@@ -858,6 +865,7 @@
     ta.dispatchEvent(new Event('input'));
   }
 
+  // Like digabi: the visual editor gets mq[fn](arg); the LaTeX box gets the plain text.
   function insertIntoMath(item) {
     if (!mathSession) {
       // No formula open: start one at the caret and put the command in it.
@@ -865,27 +873,26 @@
       openMathEditor('');
     }
     const s = mathSession;
-    const [method, arg, keys] = item.mq || [];
-    if (!item.mq || s.lossy || s.lastFocus === 'ta' || (method === 'write' && !mathQuillSupports(arg))) {
-      insertIntoTextarea(s, item.tex);
+    const { fn, arg, text } = item;
+    if (s.lossy || s.lastFocus === 'ta' || (fn === 'write' && !mathQuillSupports(arg))) {
+      insertIntoTextarea(s, text);
       return;
     }
     const before = s.mq.latex();
     try {
-      s.mq[method](method === 'write' ? toMathQuill(arg) : arg);
-      if (keys) keys.forEach(k => s.mq.keystroke(k));
+      s.mq[fn](fn === 'write' ? toMathQuill(arg) : arg);
     } catch (err) {
       console.warn('MathQuill could not insert', arg, err);
     }
     if (s.mq.latex() === before) {
-      insertIntoTextarea(s, item.tex);
+      insertIntoTextarea(s, text);
       return;
     }
     s.mq.focus();
   }
 
   function onSymbol(sym) {
-    if (mathSession) insertIntoMath({ mq: ['write', sym.tex], tex: sym.tex });
+    if (mathSession) insertIntoMath({ fn: sym.cmd ? 'cmd' : 'write', arg: sym.tex, text: sym.tex });
     else insertTextAtCaret(sym.c);
   }
 
@@ -928,15 +935,17 @@
 
     commandRow.innerHTML = '';
     window.ME_COMMANDS.forEach(cmd => {
+      const text = cmd.label || cmd.action;
+      const face = cmd.label ? cmd.label.replace(/X/g, '\\square') : cmd.action;
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'cmd';
-      b.title = cmd.tex.replace(CARET, '');
-      b.textContent = cmd.tex.replace(CARET, '').replace(/\{\}/g, '{ }');
-      b.addEventListener('click', () => insertIntoMath(cmd));
+      b.title = text;
+      b.textContent = text;
+      b.addEventListener('click', () => insertIntoMath({ fn: cmd.fn || 'cmd', arg: cmd.action, text }));
       commandRow.appendChild(b);
       whenMathJaxReady()
-        .then(() => window.MathJax.tex2svgPromise(cmd.label, { display: false }))
+        .then(() => window.MathJax.tex2svgPromise(face, { display: false }))
         .then(node => {
           const svg = node.querySelector('svg');
           if (!svg) return;

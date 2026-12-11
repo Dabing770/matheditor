@@ -6,11 +6,15 @@
 
 ## 功能
 
-- **公式输入**：按 `Ctrl + E` 在光标处插入公式。公式框上方是可视化编辑器（MathQuill），下方是 LaTeX 源码，两边实时同步。
+- **公式输入**：按 `Ctrl + E` 在光标处插入公式。公式框上方是可视化编辑器，下方是 LaTeX 源码，两边实时同步。
+  可视化编辑器用的是 Abitti 同款的 [@digabi/mathquill](https://www.npmjs.com/package/@digabi/mathquill) 0.10.12，设置也和 Abitti 一样（全部默认），所以同样的按键和按钮得到同样的 LaTeX。
   - 公式内：`/` 分数，`*` 乘号，`^` 上标，`_` 下标，`\` 输入 LaTeX 命令（如 `\alpha`、`\sqrt`）
-  - `Esc` 关闭公式，`Enter` 在下一行插入新公式，点击已有公式可重新编辑
-  - 可视编辑器不支持的写法（如 `\begin{cases}`、矩阵）会自动切换为 LaTeX 编辑 + 实时预览
-- **工具栏**：常用特殊字符（与 Abitti 的分组相同：基本符号与希腊字母、代数、几何与向量、逻辑与集合）和公式模板（分数、根号、积分、求和、极限、向量、矩阵等）
+  - 和 Abitti 一样：在指数、下标、分数等方框里输入 `+ − =` 不会自动跳出，要按 `→` 移出（`x^2+1` 会得到 `x^{2+1}`）；
+    `pi`、`alpha`、`sqrt` 不会自动变成符号，要输入 `\pi`、`\alpha`；小数逗号写成 `3{,}14`
+  - 方向键不会离开公式；`Esc` 关闭公式，LaTeX 栏里按 `Tab` 关闭公式，可视编辑器里按 `Shift + Tab` 关闭并回到公式前；`Enter` 在下一行插入新公式（刚输入的 `\命令` 会先被确认，如 `\intsub` 变成 `\bigg/…`；在 LaTeX 栏里 `Enter` 是换行），点击已有公式可重新编辑
+  - 可视编辑器不支持的写法会自动切换为 LaTeX 编辑 + 实时预览
+- **工具栏**：特殊字符和公式按钮与 Abitti 完全相同（同样的分组、顺序和生成的 LaTeX），
+  包括芬兰式区间 `]x]`、代入线 `\bigg/`、单位向量 ī j̄ k̄、同位素左上下标、扩分/约分写法、`array` 表格等
 - **保存 LaTeX**：查看、复制或保存完整的 `.tex` 文档；含中文时自动使用 `ctexart`（请用 XeLaTeX 编译）；含图片时保存为 `.zip`
 - **打开 .tex**：重新载入之前保存的 `.tex` 文件继续编辑
 - **导出 PDF**：生成 A4 PDF；也可点「打印」通过系统打印对话框另存为矢量 PDF
@@ -60,9 +64,11 @@ js/i18n.js        界面文字（中文 / 芬兰语 / 英语）
 
 ## 使用的开源库
 
-- [MathQuill](http://mathquill.com/) 0.10.1 —— 可视化公式编辑（需要 jQuery）
+- [@digabi/mathquill](https://github.com/digabi/mathquill) 0.10.12 —— Abitti 使用的 MathQuill 分支，可视化公式编辑（需要 jQuery；MPL-2.0）
 - [MathJax](https://www.mathjax.org/) 3.2.2 —— 把公式渲染成 SVG
 - [html2pdf.js](https://github.com/eKoopmans/html2pdf.js) 0.10.1 —— 导出 PDF（点击时才加载）
 - [JSZip](https://stuk.github.io/jszip/) 3.10.1 —— 含图片的 LaTeX 打包下载（需要时才加载）
 
-本项目是独立实现，仅参考了 Abitti 编辑器的输入方式，与 Digabi / YTL 无关。
+工具栏的字符与公式按钮列表取自 [digabi/rich-text-editor](https://github.com/digabi/rich-text-editor)
+（© 2017 Matriculation Examination Board, Finland，MIT 许可，许可声明见 `js/symbols.js`）。
+其余部分是独立实现，与 Digabi / YTL 无关。

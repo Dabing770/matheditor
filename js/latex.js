@@ -10,6 +10,11 @@
 
   const BLOCK = /^(DIV|P|LI|UL|OL|H[1-6]|BLOCKQUOTE|PRE|TABLE|TBODY|TR|SECTION|ARTICLE|HEADER|FOOTER)$/;
 
+  // Trims a formula without breaking a trailing "\ " (a typed space): "x\ " must not become "x\".
+  function trimLatex(latex) {
+    return latex.replace(/^\s+/, '').replace(/(\\?)\s+$/, (m, bs) => (bs ? '\\ ' : ''));
+  }
+
   /* ---------- editor DOM -> lines ---------- */
 
   function docToLines(root) {
@@ -44,7 +49,7 @@
 
         if (el.classList.contains('math-editor')) {
           const ta = el.querySelector('textarea');
-          const latex = ta ? ta.value.trim() : '';
+          const latex = ta ? trimLatex(ta.value) : '';
           if (latex) { ensure(); cur.push({ type: 'math', latex }); }
           continue;
         }
@@ -120,8 +125,17 @@
     '‰': '\\textperthousand{}',
     '…': '\\ldots{}',
     '°': '$^{\\circ}$',
-    '−': '$-$'
+    '−': '$-$',
+    '⇌': '$\\rightleftharpoons$',
+    '⇅': '$\\uparrow\\!\\downarrow$'
   };
+
+  // Characters the exam editor leaves as they are inside formulas (°, ‰, ⇅): taught to LaTeX in the preamble.
+  const MATH_UNICODE = [
+    ['°', '\\ensuremath{^{\\circ}}'],
+    ['‰', '\\ensuremath{\\text{\\textperthousand}}'],
+    ['⇅', '\\ensuremath{\\uparrow\\!\\downarrow}']
+  ];
 
   // Special characters typed as text are written as small formulas so pdfLaTeX accepts them.
   const SYMBOL_TEXT = {};
@@ -144,6 +158,7 @@
     const { title, lines } = opts;
     let hasImages = false;
     let hasCjk = CJK.test(title || '');
+    let allMath = '';
 
     function lineToLatex(line) {
       let s = '';
@@ -159,6 +174,7 @@
           }
           s += x;
         } else if (tok.type === 'math') {
+          allMath += tok.latex + '\n';
           s += '$' + tok.latex + '$';
         } else if (tok.type === 'image') {
           const info = opts.imageName ? opts.imageName(tok) : null;
@@ -204,6 +220,13 @@
       out.push('\\usepackage[T1]{fontenc}');
     }
     out.push('\\usepackage{amsmath,amssymb}');
+    // \xrightleftharpoons (the ⇌ button) comes from mathtools.
+    if (/\\x[a-zA-Z]*harpoons|\\x[lL]eftrightarrow/.test(allMath)) out.push('\\usepackage{mathtools}');
+    const unicode = MATH_UNICODE.filter(([ch]) => allMath.includes(ch));
+    if (unicode.length) {
+      out.push('\\usepackage{newunicodechar}');
+      unicode.forEach(([ch, def]) => out.push('\\newunicodechar{' + ch + '}{' + def + '}'));
+    }
     out.push('\\usepackage[margin=2.5cm]{geometry}');
     out.push('\\usepackage{parskip}');
     if (hasImages) out.push('\\usepackage{graphicx}');
@@ -397,7 +420,7 @@
     const cur = () => lines[lines.length - 1];
     const ctx = {
       text(text, fmt) { cur().push({ type: 'text', text, b: !!fmt.b, i: !!fmt.i, u: !!fmt.u }); },
-      math(latex) { latex = latex.trim(); if (latex) cur().push({ type: 'math', latex }); },
+      math(latex) { latex = trimLatex(latex); if (latex) cur().push({ type: 'math', latex }); },
       newline() { lines.push([]); },
       image() { cur().push({ type: 'text', text: imageLabel || '[image]', b: false, i: false, u: false }); }
     };
@@ -463,7 +486,7 @@
     INLINE_MATH.lastIndex = 0;
     while ((m = INLINE_MATH.exec(text))) {
       if (m.index > last) out.push({ type: 'text', text: text.slice(last, m.index) });
-      const latex = (m[1] || m[2] || m[3] || m[4] || '').trim();
+      const latex = trimLatex(m[1] || m[2] || m[3] || m[4] || '');
       if (latex) out.push({ type: 'math', latex });
       last = INLINE_MATH.lastIndex;
     }
@@ -478,6 +501,7 @@
     escapeText,
     toLatexDocument,
     parseDocument,
-    splitTextAndMath
+    splitTextAndMath,
+    trimLatex
   };
 })();
