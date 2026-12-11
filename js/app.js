@@ -30,10 +30,11 @@
   /* ================= i18n ================= */
 
   let lang = store.get(LANG_KEY);
-  if (!window.ME_I18N[lang]) lang = 'zh';
+  if (!window.ME_I18N[lang]) lang = 'en'; // English until the user picks another language in Settings
 
   function t(key, vars) {
     let s = window.ME_I18N[lang][key];
+    if (s == null) s = window.ME_I18N.en[key];
     if (s == null) s = window.ME_I18N.zh[key];
     if (s == null) return key;
     if (vars && typeof s === 'string') s = s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? vars[k] : ''));
@@ -1437,7 +1438,7 @@
     renderSettings();
   });
   $('#lang-select').addEventListener('change', e => {
-    lang = window.ME_I18N[e.target.value] ? e.target.value : 'zh';
+    lang = window.ME_I18N[e.target.value] ? e.target.value : 'en';
     store.set(LANG_KEY, lang);
     applyI18n();
   });
