@@ -1804,8 +1804,15 @@
     }).filter(tok => tok !== null));
     const json = JSON.stringify({ v: 1, t: titleInput.value, l: lines });
     const raw = new TextEncoder().encode(json);
-    const data = canCompress ? '1' + bytesToBase64Url(await pipeBytes(raw, new CompressionStream('deflate-raw')))
-      : '0' + bytesToBase64Url(raw);
+    let data = null;
+    if (canCompress) {
+      try {
+        data = '1' + bytesToBase64Url(await pipeBytes(raw, new CompressionStream('deflate-raw')));
+      } catch (err) {
+        console.warn('Compression is not available; the link is made without it.', err);
+      }
+    }
+    if (!data) data = '0' + bytesToBase64Url(raw); // older browsers: a longer link that still works
     return { data, skipped };
   }
 
