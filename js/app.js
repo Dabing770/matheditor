@@ -4,8 +4,13 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  // The open document is also kept in localStorage, because it can be written while the page closes.
+  // All documents and their earlier versions live in IndexedDB (js/db.js).
   const STORAGE_KEY = 'matheditor.document.v1';
+  const CURRENT_KEY = 'matheditor.currentDoc';
   const LANG_KEY = 'matheditor.lang';
+  const SNAP_EVERY = 5 * 60 * 1000; // a version every 5 minutes while writing
+  const SNAP_LIMIT = 60;            // versions kept per document
   const LIBS = {
     html2pdf: 'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js',
     jszip: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'
@@ -14,7 +19,8 @@
 
   const store = {
     get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
-    set(key, value) { try { localStorage.setItem(key, value); return true; } catch (e) { return false; } }
+    set(key, value) { try { localStorage.setItem(key, value); return true; } catch (e) { return false; } },
+    remove(key) { try { localStorage.removeItem(key); } catch (e) { /* nothing to do */ } }
   };
 
   /* Where exported files go. Chrome and Edge let a page keep a folder handle and
@@ -22,7 +28,7 @@
   const SETTINGS_KEY = 'matheditor.settings.v1';
   const canPickFolder = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
   const canPickFile = window.isSecureContext && typeof window.showSaveFilePicker === 'function';
-  const settings = { useFolder: false, askEachTime: false };
+  const settings = { useFolder: false, askEachTime: false, plot: true };
   try { Object.assign(settings, JSON.parse(store.get(SETTINGS_KEY) || '{}')); } catch (e) { /* keep defaults */ }
   let saveFolder = null; // FileSystemDirectoryHandle, kept in IndexedDB
   const savedThisSession = new Set(); // names already written to the folder, so re-saving does not ask again
@@ -46,6 +52,7 @@
     document.title = t('appName');
     $$('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
     $$('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', el.title); });
+    $$('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
     titleInput.placeholder = t('titlePlaceholder');
     editor.dataset.placeholder = t('editorPlaceholder');
     $('#lang-select').value = lang;
@@ -119,29 +126,8 @@
 
   // Folder handles cannot be stored in localStorage, so they go to IndexedDB.
   const handleStore = {
-    db: null,
-    open() {
-      if (!this.db) {
-        this.db = new Promise((resolve, reject) => {
-          const req = indexedDB.open('matheditor', 1);
-          req.onupgradeneeded = () => req.result.createObjectStore('handles');
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
-        });
-      }
-      return this.db;
-    },
-    async run(mode, fn) {
-      const db = await this.open();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction('handles', mode);
-        const req = fn(tx.objectStore('handles'));
-        tx.oncomplete = () => resolve(req.result);
-        tx.onerror = () => reject(tx.error);
-      });
-    },
-    get(key) { return this.run('readonly', st => st.get(key)); },
-    set(key, value) { return this.run('readwrite', st => st.put(value, key)); }
+    get: key => window.ME_DB.getHandle(key),
+    set: (key, value) => window.ME_DB.setHandle(key, value)
   };
 
   function saveSettings() { store.set(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -243,6 +229,13 @@
     else if (current) hint = t('hintFolder', { name: current.name });
     else hint = t('hintDownloads');
     $('#save-hint').textContent = hint;
+
+    $('#plot-enabled').checked = settings.plot !== false;
+    applyToolSettings();
+  }
+
+  function applyToolSettings() {
+    $('#btn-graph').hidden = settings.plot === false;
   }
 
   async function loadSaveFolder() {
@@ -497,6 +490,94 @@
   /* ================= autosave & status ================= */
 
   let saveTimer = null;
+  let dirty = false;                    // changed since the last save
+  let currentDoc = null;                // { id, created }
+  let docsOk = true;                    // IndexedDB works (several documents, versions)
+  let persistChain = Promise.resolve(); // the last IndexedDB write
+  let lastSnap = { docId: null, time: 0, hash: '' };
+
+  function newId() {
+    return 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  // A short fingerprint of a version, to see whether anything changed.
+  function hashString(s) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(36) + ':' + s.length.toString(36);
+  }
+
+  function countStats() {
+    const formulas = editor.querySelectorAll('img.math').length + (mathSession && mathSession.ta.value.trim() ? 1 : 0);
+    let chars = 0;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => (inMathEditor(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)
+    });
+    while (walker.nextNode()) chars += walker.currentNode.nodeValue.replace(/\s/g, '').length;
+    return { formulas, chars };
+  }
+
+  function buildRecord() {
+    const html = serializeForStorage();
+    const preview = window.ME_LATEX.linesToPlainText(window.ME_LATEX.docToLines(editor)).replace(/\s+/g, ' ').trim().slice(0, 160);
+    const stats = countStats();
+    return {
+      id: currentDoc.id,
+      created: currentDoc.created,
+      updated: Date.now(),
+      title: titleInput.value,
+      html,
+      preview,
+      formulas: stats.formulas,
+      chars: stats.chars
+    };
+  }
+
+  function isEmptyRecord(rec) {
+    return !String(rec.title || '').trim() && !String(rec.preview || '').trim() && !/<img/i.test(rec.html || '');
+  }
+
+  function recordHash(rec) {
+    return hashString((rec.title || '') + '\n' + (rec.html || ''));
+  }
+
+  // Keeps an earlier version: at most one every `minGap` ms, and only when something changed.
+  function maybeSnapshot(rec, minGap) {
+    if (!docsOk || isEmptyRecord(rec)) return Promise.resolve();
+    const hash = recordHash(rec);
+    if (lastSnap.docId === rec.id && (hash === lastSnap.hash || rec.updated - lastSnap.time < minGap)) return Promise.resolve();
+    lastSnap = { docId: rec.id, time: rec.updated, hash };
+    return window.ME_DB.addSnapshot({
+      docId: rec.id, time: rec.updated, title: rec.title, html: rec.html,
+      preview: rec.preview, formulas: rec.formulas, chars: rec.chars, hash
+    }, SNAP_LIMIT).catch(err => console.warn('Version not kept', err));
+  }
+
+  // After opening a document: remember its latest version, and keep the opened state if it is not one yet.
+  async function initSnapshots(rec) {
+    lastSnap = { docId: rec.id, time: 0, hash: '' };
+    if (!docsOk) return;
+    try {
+      const latest = await window.ME_DB.latestSnapshot(rec.id);
+      if (!currentDoc || currentDoc.id !== rec.id) return;
+      if (latest) lastSnap = { docId: rec.id, time: latest.time, hash: latest.hash };
+      if (rec.html != null) await maybeSnapshot(Object.assign({ formulas: 0, chars: 0, preview: '' }, rec, { updated: rec.updated || Date.now() }), 0);
+    } catch (err) {
+      console.warn(err);
+    }
+  }
+
+  function setStatus(text, isError) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle('error', !!isError);
+  }
+
+  function savedNowText() {
+    return t('saved', { time: new Date().toLocaleTimeString(t('htmlLang'), { hour: '2-digit', minute: '2-digit' }) });
+  }
 
   function serializeForStorage() {
     const clone = editor.cloneNode(true);
@@ -516,27 +597,41 @@
     return clone.innerHTML;
   }
 
-  function saveNow() {
+  // Saves the open document if it changed. Resolves when IndexedDB has it.
+  function saveNow(force) {
     clearTimeout(saveTimer);
-    const ok = store.set(STORAGE_KEY, JSON.stringify({ title: titleInput.value, html: serializeForStorage(), updated: Date.now() }));
-    const time = new Date().toLocaleTimeString(t('htmlLang'), { hour: '2-digit', minute: '2-digit' });
-    statusEl.textContent = ok ? t('saved', { time }) : t('saveFailed');
-    statusEl.classList.toggle('error', !ok);
+    if ((!dirty && !force) || !currentDoc) return persistChain;
+    dirty = false;
+    const rec = buildRecord();
+    const okLocal = store.set(STORAGE_KEY, JSON.stringify(rec));
+    if (!okLocal) store.remove(STORAGE_KEY); // never leave an older copy that would win on the next visit
+    store.set(CURRENT_KEY, rec.id);
+    if (okLocal) setStatus(savedNowText(), false);
+    persistChain = persistChain.then(async () => {
+      if (!docsOk) {
+        if (!okLocal) setStatus(t('saveFailed'), true);
+        return;
+      }
+      try {
+        await window.ME_DB.putDoc(rec);
+        if (!okLocal) setStatus(savedNowText(), false);
+        await maybeSnapshot(rec, SNAP_EVERY);
+      } catch (err) {
+        console.warn('Saving failed', err);
+        if (!okLocal) setStatus(t('saveFailed'), true);
+      }
+    });
+    return persistChain;
   }
 
   function scheduleSave() {
+    dirty = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 700);
   }
 
   function updateStats() {
-    const formulas = editor.querySelectorAll('img.math').length + (mathSession && mathSession.ta.value.trim() ? 1 : 0);
-    let chars = 0;
-    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
-      acceptNode: n => (inMathEditor(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)
-    });
-    while (walker.nextNode()) chars += walker.currentNode.nodeValue.replace(/\s/g, '').length;
-    statsEl.textContent = t('stats', { formulas, chars });
+    statsEl.textContent = t('stats', countStats());
   }
 
   function updateEmptyState() {
@@ -993,11 +1088,67 @@
   });
 
   editor.addEventListener('click', e => {
+    const figure = e.target.closest && e.target.closest('img.plot, img.drawing');
+    if (figure && editor.contains(figure)) {
+      e.preventDefault();
+      if (figure.classList.contains('plot')) openPlot(figure);
+      else openDrawing(figure);
+      return;
+    }
     const img = e.target.closest && e.target.closest('img.math');
     if (!img || !editor.contains(img) || inMathEditor(img)) return;
     e.preventDefault();
     openMathEditor(img.dataset.latex || img.alt || '', img);
   });
+
+  /* ================= graphs & drawings ================= */
+
+  function readSpec(img, kind) {
+    try { return JSON.parse(img.dataset[kind] || 'null'); } catch (e) { return null; }
+  }
+
+  function figureHtml(kind, spec, src, width) {
+    return '<img class="pasted ' + kind + '" src="' + escapeHtml(src) + '" width="' + Math.round(width) + '" alt=""' +
+      ' data-' + kind + '="' + escapeHtml(JSON.stringify(spec)) + '">';
+  }
+
+  // Puts a finished graph or drawing into the document: replaces `target`, or inserts at `range`.
+  function placeFigure(kind, spec, src, width, target, range) {
+    if (target && editor.contains(target)) {
+      record();
+      target.src = src;
+      target.setAttribute('width', String(Math.round(width)));
+      target.dataset[kind] = JSON.stringify(spec);
+      contentChanged();
+      record();
+      return;
+    }
+    if (range && editor.contains(range.startContainer)) savedRange = range;
+    record();
+    insertHtmlAtCaret(figureHtml(kind, spec, src, width));
+  }
+
+  // Where a new figure goes: the caret, taken before a dialog moves the focus away.
+  function figureRange() {
+    if (mathSession) closeMathEditor({ caret: 'after' });
+    return getEditorRange().cloneRange();
+  }
+
+  function openPlot(target) {
+    if (settings.plot === false) { toast(t('plotDisabled')); return; }
+    const range = target ? null : figureRange();
+    window.ME_PLOT.open(target ? readSpec(target, 'plot') : null, target,
+      (spec, src, width, tgt) => placeFigure('plot', spec, src, width, tgt, range));
+  }
+
+  function openDrawing(target) {
+    const range = target ? null : figureRange();
+    window.ME_DRAW.open(target ? readSpec(target, 'drawing') : null, target,
+      (spec, src, width, tgt) => placeFigure('drawing', spec, src, width, tgt, range));
+  }
+
+  $('#btn-graph').addEventListener('click', () => openPlot(null));
+  $('#btn-draw').addEventListener('click', () => openDrawing(null));
 
   // Copy & cut: plain text gets $…$ around formulas so it can be pasted elsewhere.
   function onCopy(e, cut) {
@@ -1023,7 +1174,12 @@
         const l = escapeHtml(tok.latex);
         return '<img class="math" data-latex="' + l + '" alt="' + l + '">';
       }
-      if (tok.type === 'image') return '<img class="pasted" src="' + escapeHtml(tok.src) + '" alt="">';
+      if (tok.type === 'image') {
+        const kind = tok.plot ? 'plot' : tok.drawing ? 'drawing' : '';
+        const width = /^\d{1,4}$/.test(tok.width || '') ? ' width="' + tok.width + '"' : '';
+        return '<img class="pasted' + (kind ? ' ' + kind : '') + '" src="' + escapeHtml(tok.src) + '"' + width + ' alt=""' +
+          (kind ? ' data-' + kind + '="' + escapeHtml(tok[kind]) + '"' : '') + '>';
+      }
       let html = escapeHtml(tok.text);
       if (tok.u) html = '<u>' + html + '</u>';
       if (tok.i) html = '<i>' + html + '</i>';
@@ -1073,7 +1229,7 @@
       return;
     }
     const html = data.getData('text/html');
-    if (html && /data-latex=/.test(html)) {
+    if (html && /data-(?:latex|plot|drawing)=/.test(html)) {
       e.preventDefault();
       insertHtmlAtCaret(sanitizedHtmlLines(html));
       return;
@@ -1155,6 +1311,11 @@
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    // Inside a dialog (graph, drawing …) these shortcuts must not reach the document behind it.
+    if (e.target.closest && e.target.closest('dialog')) {
+      if (key === 's' || key === 'e') e.preventDefault();
+      return;
+    }
     if (key === 's') { e.preventDefault(); openLatexDialog(); return; }
     if (key === 'e' && !editor.contains(e.target)) { e.preventDefault(); openMathEditorAtCaret(); return; }
     if (key === 'p') closeMathEditor({ caret: false });
@@ -1238,8 +1399,26 @@
   $('#btn-latex').addEventListener('click', openLatexDialog);
   $('#btn-copy-tex').addEventListener('click', () => copyText($('#latex-output').value));
   $('#btn-download-tex').addEventListener('click', downloadLatex);
-  $$('[data-close]').forEach(btn => btn.addEventListener('click', () => btn.closest('dialog').close()));
-  $$('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
+  // A dialog may set dialog.beforeClose = () => false to stay open (the drawing asks first).
+  const mayClose = d => !d.beforeClose || d.beforeClose() !== false;
+  $$('[data-close]').forEach(btn => btn.addEventListener('click', () => {
+    const d = btn.closest('dialog');
+    if (mayClose(d)) d.close();
+  }));
+  $$('dialog').forEach(d => {
+    d.addEventListener('cancel', e => { if (!mayClose(d)) e.preventDefault(); });
+    // Close on a click on the backdrop, but not after a drag that only ended there.
+    let downOnBackdrop = false;
+    d.addEventListener('mousedown', e => {
+      const r = d.getBoundingClientRect();
+      const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      downOnBackdrop = e.target === d && outside;
+    });
+    d.addEventListener('click', e => {
+      if (e.target === d && downOnBackdrop && !d.hasAttribute('data-keep-open') && mayClose(d)) d.close();
+      downOnBackdrop = false;
+    });
+  });
 
   /* ================= open .tex ================= */
 
@@ -1251,11 +1430,8 @@
     try {
       const text = await file.text();
       const parsed = window.ME_LATEX.parseDocument(text, t('imageSkipped'));
-      if (mathSession) closeMathEditor({ caret: false });
-      record();
-      loadLines(parsed.title, parsed.lines);
-      record();
-      saveNow();
+      // A .tex file opens as a new document; the one that was open stays in "Documents".
+      await newDocument({ title: parsed.title || file.name.replace(/\.[^.]+$/, ''), html: linesToHtml(parsed.lines) });
       toast(t('opened', { name: file.name }));
     } catch (err) {
       console.error(err);
@@ -1263,28 +1439,482 @@
     }
   });
 
-  function loadLines(title, lines) {
-    titleInput.value = title || '';
-    const html = lines.map(line => '<div>' + (line.length ? tokensToHtml(line) : '<br>') + '</div>').join('');
-    editor.innerHTML = html || '<div><br></div>';
-    refreshFormulas();
-    contentChanged(false);
-    focusEditorAt(endOfDocumentRange());
+  function linesToHtml(lines) {
+    return lines.map(line => '<div>' + (line.length ? tokensToHtml(line) : '<br>') + '</div>').join('') || '<div><br></div>';
   }
 
-  /* ================= new document ================= */
+  /* ================= documents ================= */
 
-  $('#btn-new').addEventListener('click', () => {
-    if (!window.confirm(t('confirmNew'))) return;
+  // Shows a stored document in the editor (nothing is saved here).
+  function showDoc(rec) {
     if (mathSession) closeMathEditor({ caret: false });
+    currentDoc = { id: rec.id, created: rec.created || rec.updated || Date.now() };
+    titleInput.value = rec.title || '';
+    editor.innerHTML = rec.html || '';
+    ensureStructure();
+    refreshFormulas();
+    history.stack = [];
+    history.idx = -1;
+    updateEmptyState();
+    updateStats();
     record();
-    titleInput.value = '';
-    editor.innerHTML = '<div><br></div>';
-    contentChanged(false);
+    clearTimeout(saveTimer);
+    dirty = false;
+    store.set(CURRENT_KEY, rec.id);
+    if (!store.set(STORAGE_KEY, JSON.stringify(rec))) store.remove(STORAGE_KEY);
+    setStatus('', false);
+    initSnapshots(rec);
+  }
+
+  // Saves the open document before another one is shown. An empty document is not kept.
+  async function leaveCurrent() {
+    if (!currentDoc) return;
+    if (mathSession) closeMathEditor({ caret: false });
+    saveNow();
+    await persistChain;
+    if (!docsOk) return;
+    const rec = buildRecord();
+    try {
+      if (isEmptyRecord(rec)) await window.ME_DB.deleteDoc(rec.id);
+      else await maybeSnapshot(rec, 0);
+    } catch (err) {
+      console.warn(err);
+    }
+  }
+
+  async function openDoc(id) {
+    if (currentDoc && currentDoc.id === id) return true;
+    await leaveCurrent();
+    const rec = await window.ME_DB.getDoc(id);
+    if (!rec) { toast(t('openFailed'), true); return false; }
+    showDoc(rec);
+    focusEditorAt(endOfDocumentRange());
+    return true;
+  }
+
+  // Starts a new document, empty or with `init` ({ title, html }).
+  async function newDocument(init) {
+    if (!docsOk && currentDoc && !isEmptyRecord(buildRecord()) && !init && !window.confirm(t('confirmNew'))) return;
+    await leaveCurrent();
+    const now = Date.now();
+    const rec = { id: newId(), created: now, updated: now, title: '', html: '<div><br></div>', preview: '', formulas: 0, chars: 0 };
+    if (init) Object.assign(rec, init);
+    showDoc(rec);
+    if (init) {
+      saveNow(true);
+      titleInput.blur();
+      focusEditorAt(endOfDocumentRange());
+    } else {
+      if (docsOk) window.ME_DB.putDoc(rec).catch(err => console.warn(err));
+      titleInput.focus();
+    }
+  }
+
+  $('#btn-new').addEventListener('click', () => newDocument());
+
+  function formatWhen(ts) {
+    const d = new Date(ts);
+    const now = new Date();
+    const loc = t('htmlLang');
+    const time = d.toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit' });
+    if (d.toDateString() === now.toDateString()) return t('todayAt', { time });
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return t('yesterdayAt', { time });
+    const date = d.toLocaleDateString(loc, { day: 'numeric', month: 'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+    return date + ' ' + time;
+  }
+
+  function formatDay(ts) {
+    const d = new Date(ts);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) return t('today');
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return t('yesterday');
+    return d.toLocaleDateString(t('htmlLang'), { weekday: 'short', day: 'numeric', month: 'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+  }
+
+  let docsCache = [];
+
+  async function openDocsDialog() {
+    if (!docsOk) { toast(t('docsUnavailable'), true); return; }
+    if (mathSession) closeMathEditor({ caret: false });
+    saveNow();
+    await persistChain;
+    try {
+      docsCache = await window.ME_DB.listDocs();
+    } catch (err) {
+      toast(t('docsUnavailable'), true);
+      return;
+    }
+    $('#docs-search').value = '';
+    renderDocsList();
+    const dialog = $('#docs-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function renderDocsList() {
+    const list = $('#docs-list');
+    const q = $('#docs-search').value.trim().toLowerCase();
+    list.innerHTML = '';
+    const docs = docsCache.filter(d => !q || (d.title || '').toLowerCase().includes(q) || (d.preview || '').toLowerCase().includes(q));
+    $('#docs-empty').hidden = docs.length > 0;
+    docs.forEach(d => {
+      const li = document.createElement('li');
+      li.className = 'doc-item' + (currentDoc && d.id === currentDoc.id ? ' current' : '');
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'doc-open';
+      const title = document.createElement('span');
+      title.className = 'doc-title-line';
+      title.textContent = (d.title || '').trim() || t('titlePlaceholder');
+      if (currentDoc && d.id === currentDoc.id) {
+        const tag = document.createElement('span');
+        tag.className = 'doc-tag';
+        tag.textContent = t('docsCurrent');
+        title.appendChild(tag);
+      }
+      const preview = document.createElement('span');
+      preview.className = 'doc-preview';
+      preview.textContent = d.preview || t('docsBlank');
+      const meta = document.createElement('span');
+      meta.className = 'doc-meta';
+      meta.textContent = formatWhen(d.updated) + ' · ' + t('stats', { formulas: d.formulas || 0, chars: d.chars || 0 });
+      open.append(title, preview, meta);
+      open.addEventListener('click', async () => {
+        $('#docs-dialog').close();
+        await openDoc(d.id);
+      });
+
+      const actions = document.createElement('span');
+      actions.className = 'doc-actions';
+      const dup = smallIconButton('<path d="M7.25 7.25h8.5v8.5h-8.5z"/><path d="M12.75 7.25v-3h-8.5v8.5h3"/>', t('docsDuplicate'));
+      dup.addEventListener('click', () => duplicateDoc(d));
+      const del = smallIconButton('<path d="M4.5 6h11M8 6V4.5h4V6M6 6l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L14 6"/>', t('docsDelete'));
+      del.classList.add('danger');
+      del.addEventListener('click', () => deleteDoc(d));
+      actions.append(dup, del);
+
+      li.append(open, actions);
+      list.appendChild(li);
+    });
+  }
+
+  function smallIconButton(paths, label) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn plain icon-only';
+    b.title = label;
+    b.setAttribute('aria-label', label);
+    b.innerHTML = '<svg class="ico" viewBox="0 0 20 20" aria-hidden="true">' + paths + '</svg>';
+    return b;
+  }
+
+  async function duplicateDoc(d) {
+    const now = Date.now();
+    const copy = Object.assign({}, d, { id: newId(), created: now, updated: now, title: ((d.title || '').trim() || t('titlePlaceholder')) + ' ' + t('docsCopySuffix') });
+    try {
+      await window.ME_DB.putDoc(copy);
+      docsCache = await window.ME_DB.listDocs();
+      renderDocsList();
+    } catch (err) {
+      toast(t('docsUnavailable'), true);
+    }
+  }
+
+  async function deleteDoc(d) {
+    const name = (d.title || '').trim() || t('titlePlaceholder');
+    if (!window.confirm(t('docsConfirmDelete', { name }))) return;
+    const isCurrent = currentDoc && d.id === currentDoc.id;
+    if (isCurrent) {
+      // Stop saving the document that is being removed.
+      if (mathSession) closeMathEditor({ caret: false });
+      clearTimeout(saveTimer);
+      dirty = false;
+      await persistChain;
+    }
+    try {
+      await window.ME_DB.deleteDoc(d.id);
+      docsCache = await window.ME_DB.listDocs();
+    } catch (err) {
+      toast(t('docsUnavailable'), true);
+      return;
+    }
+    if (isCurrent) {
+      currentDoc = null;
+      store.remove(STORAGE_KEY);
+      if (docsCache.length) showDoc(docsCache[0]);
+      else await newDocument();
+      docsCache = await window.ME_DB.listDocs();
+    }
+    renderDocsList();
+    toast(t('docsDeleted', { name }));
+  }
+
+  $('#btn-docs').addEventListener('click', openDocsDialog);
+  $('#docs-search').addEventListener('input', renderDocsList);
+  $('#docs-new').addEventListener('click', async () => {
+    $('#docs-dialog').close();
+    await newDocument();
+  });
+
+  /* ================= version history ================= */
+
+  let historyItems = [];
+  let historySelected = null;
+
+  async function openHistoryDialog() {
+    if (!docsOk) { toast(t('docsUnavailable'), true); return; }
+    if (mathSession) closeMathEditor({ caret: false });
+    saveNow();
+    await persistChain;
+    let snaps;
+    try {
+      snaps = await window.ME_DB.listSnapshots(currentDoc.id);
+    } catch (err) {
+      toast(t('docsUnavailable'), true);
+      return;
+    }
+    const now = buildRecord();
+    const nowHash = recordHash(now);
+    // The newest version is often the same as what is open now; show it once.
+    if (snaps.length && snaps[0].hash === nowHash) snaps = snaps.slice(1);
+    historyItems = [Object.assign({ current: true, time: Date.now() }, now)].concat(snaps);
+    renderHistoryList();
+    selectHistoryItem(historyItems[1] || historyItems[0]);
+    const dialog = $('#history-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function renderHistoryList() {
+    const list = $('#history-list');
+    list.innerHTML = '';
+    let lastDay = '';
+    historyItems.forEach(item => {
+      const day = new Date(item.time).toDateString();
+      if (!item.current && day !== lastDay) {
+        const h = document.createElement('li');
+        h.className = 'history-day';
+        h.textContent = formatDay(item.time);
+        list.appendChild(h);
+      }
+      if (!item.current) lastDay = day;
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'history-item';
+      const when = document.createElement('span');
+      when.className = 'history-when';
+      when.textContent = item.current ? t('historyCurrent')
+        : new Date(item.time).toLocaleTimeString(t('htmlLang'), { hour: '2-digit', minute: '2-digit' });
+      const meta = document.createElement('span');
+      meta.className = 'history-meta';
+      meta.textContent = t('stats', { formulas: item.formulas || 0, chars: item.chars || 0 });
+      b.append(when, meta);
+      b.addEventListener('click', () => selectHistoryItem(item));
+      item.button = b;
+      li.appendChild(b);
+      list.appendChild(li);
+    });
+    $('#history-empty').hidden = historyItems.length > 1;
+  }
+
+  function selectHistoryItem(item) {
+    historySelected = item;
+    historyItems.forEach(it => it.button && it.button.setAttribute('aria-current', String(it === item)));
+    const title = $('#history-title');
+    title.textContent = (item.title || '').trim() || t('titlePlaceholder');
+    title.classList.toggle('placeholder', !(item.title || '').trim());
+    const body = $('#history-body');
+    body.innerHTML = item.html || '';
+    $$('img.math', body).forEach(img => {
+      const latex = img.dataset.latex || img.alt;
+      if (latex) renderLatex(latex).then(r => applyRender(img, r)).catch(() => {});
+    });
+    const restore = $('#history-restore');
+    restore.disabled = !!item.current;
+    $('#history-when').textContent = item.current ? t('historyCurrent') : formatWhen(item.time);
+  }
+
+  async function restoreVersion(item) {
+    if (!item || item.current) return;
+    if (mathSession) closeMathEditor({ caret: false });
+    // Keep what is open now as a version, so restoring can be undone.
+    saveNow();
+    await persistChain;
+    await maybeSnapshot(buildRecord(), 0);
+    record();
+    titleInput.value = item.title || '';
+    editor.innerHTML = item.html || '';
+    ensureStructure();
+    refreshFormulas();
+    contentChanged();
     record();
     saveNow();
-    titleInput.focus();
+    $('#history-dialog').close();
+    focusEditorAt(endOfDocumentRange());
+    toast(t('historyRestored', { time: formatWhen(item.time) }));
+  }
+
+  $('#btn-history').addEventListener('click', openHistoryDialog);
+  $('#history-restore').addEventListener('click', () => restoreVersion(historySelected));
+
+  /* ================= share link ================= */
+
+  // The document travels inside the link (after #, which browsers never send to a server).
+  function bytesToBase64Url(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function base64UrlToBytes(s) {
+    let b = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    const bin = atob(b);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function pipeBytes(bytes, transform) {
+    const stream = new Blob([bytes]).stream().pipeThrough(transform);
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  const canCompress = typeof window.CompressionStream === 'function' && typeof window.DecompressionStream === 'function';
+
+  async function encodeShare() {
+    let skipped = 0;
+    const lines = window.ME_LATEX.docToLines(editor).map(line => line.map(tok => {
+      if (tok.type === 'text') {
+        const f = (tok.b ? 'b' : '') + (tok.i ? 'i' : '') + (tok.u ? 'u' : '');
+        return f ? { x: tok.text, f } : tok.text;
+      }
+      if (tok.type === 'math') return { m: tok.latex };
+      if (tok.type === 'image') {
+        try {
+          if (tok.plot) return { p: JSON.parse(tok.plot) };
+          if (tok.drawing) return { d: JSON.parse(tok.drawing) };
+        } catch (e) { /* treat as a picture */ }
+        skipped++;
+      }
+      return null;
+    }).filter(tok => tok !== null));
+    const json = JSON.stringify({ v: 1, t: titleInput.value, l: lines });
+    const raw = new TextEncoder().encode(json);
+    const data = canCompress ? '1' + bytesToBase64Url(await pipeBytes(raw, new CompressionStream('deflate-raw')))
+      : '0' + bytesToBase64Url(raw);
+    return { data, skipped };
+  }
+
+  async function decodeShare(data) {
+    const bytes = base64UrlToBytes(data.slice(1));
+    let raw;
+    if (data[0] === '1') {
+      if (!canCompress) throw new Error('no DecompressionStream');
+      raw = await pipeBytes(bytes, new DecompressionStream('deflate-raw'));
+    } else if (data[0] === '0') raw = bytes;
+    else throw new Error('unknown share format');
+    const obj = JSON.parse(new TextDecoder().decode(raw));
+    if (!obj || obj.v !== 1 || !Array.isArray(obj.l)) throw new Error('bad share data');
+    return obj;
+  }
+
+  // Turns shared data back into editor HTML. Everything is escaped; graphs and drawings are redrawn.
+  async function sharedToHtml(obj) {
+    const lines = obj.l.slice(0, 20000);
+    const out = [];
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue;
+      const parts = [];
+      for (const tok of line.slice(0, 5000)) {
+        if (typeof tok === 'string') parts.push(tokensToHtml([{ type: 'text', text: tok }]));
+        else if (tok && typeof tok.x === 'string') {
+          const f = String(tok.f || '');
+          parts.push(tokensToHtml([{ type: 'text', text: tok.x, b: f.includes('b'), i: f.includes('i'), u: f.includes('u') }]));
+        } else if (tok && typeof tok.m === 'string') parts.push(tokensToHtml([{ type: 'math', latex: tok.m.slice(0, 5000) }]));
+        else if (tok && tok.p) {
+          const spec = window.ME_PLOT.normalize(tok.p);
+          spec.fns = spec.fns.filter(f => f.latex.trim());
+          if (!spec.fns.length) continue;
+          const res = await window.ME_PLOT.render(spec, { scale: 2 });
+          parts.push(figureHtml('plot', spec, res.canvas.toDataURL('image/png'), window.ME_PLOT.DISPLAY_WIDTH));
+        } else if (tok && tok.d) {
+          const spec = window.ME_DRAW.normalize(tok.d);
+          const res = window.ME_DRAW.render(spec, 2);
+          if (res) parts.push(figureHtml('drawing', spec, res.canvas.toDataURL('image/png'), res.width));
+        }
+      }
+      out.push('<div>' + (parts.join('') || '<br>') + '</div>');
+    }
+    return out.join('') || '<div><br></div>';
+  }
+
+  function shareBaseUrl() {
+    return location.href.replace(/#.*$/, '');
+  }
+
+  async function openShareDialog() {
+    if (mathSession) closeMathEditor({ caret: false });
+    const input = $('#share-link');
+    const info = $('#share-info');
+    input.value = '';
+    info.textContent = '';
+    const dialog = $('#share-dialog');
+    if (!dialog.open) dialog.showModal();
+    try {
+      const { data, skipped } = await encodeShare();
+      const link = shareBaseUrl() + '#s=' + data;
+      input.value = link;
+      const notes = [t('shareLength', { n: link.length.toLocaleString(t('htmlLang')) })];
+      if (skipped) notes.push(t('shareSkipped', { n: skipped }));
+      if (link.length > 8000) notes.push(t('shareLong'));
+      info.textContent = notes.join(' ');
+      input.focus();
+      input.select();
+    } catch (err) {
+      console.error(err);
+      info.textContent = t('shareFailed');
+    }
+  }
+
+  $('#btn-share').addEventListener('click', openShareDialog);
+  $('#btn-copy-link').addEventListener('click', async () => {
+    const input = $('#share-link');
+    if (!input.value) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+    } catch (err) {
+      input.focus();
+      input.select();
+      document.execCommand('copy');
+    }
+    toast(t('linkCopied'));
   });
+
+  // Opens a shared link (on load, or when a link is pasted into this tab) as a new document.
+  let sharing = false;
+  async function openSharedFromHash() {
+    const m = /^#s=([01][A-Za-z0-9_-]+)$/.exec(location.hash);
+    if (!m || sharing) return;
+    sharing = true;
+    window.history.replaceState(null, '', location.pathname + location.search);
+    try {
+      const obj = await decodeShare(m[1]);
+      const title = typeof obj.t === 'string' ? obj.t.slice(0, 300) : '';
+      const html = await sharedToHtml(obj);
+      await newDocument({ title, html });
+      toast(t('shareOpened', { name: title.trim() || t('titlePlaceholder') }));
+    } catch (err) {
+      console.error(err);
+      toast(t('shareBroken'), true);
+    } finally {
+      sharing = false;
+    }
+  }
+  window.addEventListener('hashchange', openSharedFromHash);
 
   /* ================= PDF & print ================= */
 
@@ -1437,6 +2067,11 @@
     saveSettings();
     renderSettings();
   });
+  $('#plot-enabled').addEventListener('change', e => {
+    settings.plot = e.target.checked;
+    saveSettings();
+    applyToolSettings();
+  });
   $('#lang-select').addEventListener('change', e => {
     lang = window.ME_I18N[e.target.value] ? e.target.value : 'en';
     store.set(LANG_KEY, lang);
@@ -1444,43 +2079,107 @@
   });
 
   window.addEventListener('beforeunload', () => saveNow());
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !currentDoc) return;
+    saveNow();
+    // Leaving the page is a good moment for a version (at most one a minute).
+    persistChain.then(() => maybeSnapshot(buildRecord(), 60 * 1000));
+  });
 
   /* ================= start ================= */
 
-  function loadSaved() {
-    const raw = store.get(STORAGE_KEY);
-    if (!raw) return false;
+  function readWorkingCopy() {
     try {
-      const doc = JSON.parse(raw);
-      titleInput.value = doc.title || '';
-      editor.innerHTML = doc.html || '';
-      ensureStructure();
-      refreshFormulas();
-      return true;
+      const doc = JSON.parse(store.get(STORAGE_KEY) || 'null');
+      return doc && typeof doc.html === 'string' ? doc : null;
     } catch (err) {
-      return false;
+      return null;
     }
   }
 
+  async function startDocuments() {
+    // 1. Show the working copy from localStorage at once.
+    const wip = readWorkingCopy();
+    let migrated = false;
+    if (wip) {
+      if (!wip.id) { wip.id = newId(); wip.created = wip.updated || Date.now(); migrated = true; } // saved by an older version
+      showDoc(wip);
+    } else {
+      currentDoc = { id: newId(), created: Date.now() };
+      editor.innerHTML = '<div><br></div>';
+    }
+    focusEditorAt(endOfDocumentRange());
+
+    // 2. Bring IndexedDB up to date (or load from it).
+    try {
+      await window.ME_DB.open();
+    } catch (err) {
+      console.warn('IndexedDB is not available; only one document is kept.', err);
+      docsOk = false;
+    }
+    if (docsOk) {
+      try {
+        if (wip) {
+          const rec = await window.ME_DB.getDoc(wip.id);
+          if (migrated || !rec || (rec.updated || 0) < (wip.updated || 0)) {
+            if (!dirty) { dirty = true; }
+            saveNow();
+          } else if ((rec.updated || 0) > (wip.updated || 0) && !dirty) {
+            showDoc(rec); // changed in another tab since
+            focusEditorAt(endOfDocumentRange());
+          }
+        } else if (!dirty) {
+          const id = store.get(CURRENT_KEY);
+          let rec = id ? await window.ME_DB.getDoc(id) : null;
+          if (!rec) rec = (await window.ME_DB.listDocs())[0];
+          if (rec && !dirty) {
+            showDoc(rec);
+            focusEditorAt(endOfDocumentRange());
+          } else if (!rec) {
+            const now = Date.now();
+            await window.ME_DB.putDoc({ id: currentDoc.id, created: currentDoc.created, updated: now, title: '', html: '<div><br></div>', preview: '', formulas: 0, chars: 0 });
+          }
+        }
+      } catch (err) {
+        console.warn(err);
+      }
+    }
+    $('#btn-docs').hidden = !docsOk;
+    $('#btn-history').hidden = !docsOk;
+
+    // 3. A shared link opens as a new document.
+    await openSharedFromHash();
+  }
+
+  const figureEnv = {
+    t,
+    toast,
+    MQ,
+    renderLatex,
+    locale: () => t('htmlLang')
+  };
+  window.ME_PLOT.init(figureEnv);
+  window.ME_DRAW.init(figureEnv);
+
   buildToolbar();
-  if (!loadSaved()) editor.innerHTML = '<div><br></div>';
+  editor.innerHTML = '<div><br></div>';
   applyI18n();
   loadSaveFolder();
   updateToolbarMode();
   updateEmptyState();
-  record();
   statusEl.textContent = '';
   editor.focus({ preventScroll: true });
-  focusEditorAt(endOfDocumentRange());
+  startDocuments();
 
   // For debugging in the browser console.
   window.mathEditor = {
     get session() { return mathSession; },
+    get doc() { return currentDoc; },
     toLatex: () => buildLatexExport().tex,
     buildPrintable,
     history,
     openMathEditor,
-    closeMathEditor
+    closeMathEditor,
+    saveNow: () => saveNow(true)
   };
 })();

@@ -3,7 +3,7 @@
  * The editor is read as a list of lines; each line is a list of tokens:
  *   { type: 'text', text, b, i, u }   plain text with optional bold/italic/underline
  *   { type: 'math', latex }           a formula
- *   { type: 'image', src, el }        a pasted picture
+ *   { type: 'image', src, el }        a pasted picture, graph (plot: spec JSON) or drawing (drawing: spec JSON)
  */
 (function () {
   'use strict';
@@ -60,7 +60,12 @@
             cur.push({ type: 'math', latex: el.dataset.latex, el });
           } else if (el.getAttribute('src')) {
             ensure();
-            cur.push({ type: 'image', src: el.getAttribute('src'), el });
+            const tok = { type: 'image', src: el.getAttribute('src'), el };
+            // Graphs and drawings keep what they were made from, so they can be changed again.
+            if (el.dataset.plot) tok.plot = el.dataset.plot;
+            else if (el.dataset.drawing) tok.drawing = el.dataset.drawing;
+            if (el.getAttribute('width')) tok.width = el.getAttribute('width');
+            cur.push(tok);
           }
           continue;
         }
