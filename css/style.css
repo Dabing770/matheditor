@@ -1320,6 +1320,8 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 }
 .draw-canvas[data-tool="text"] { cursor: text; }
 .draw-canvas[data-tool="eraser"] { cursor: cell; }
+.draw-canvas[data-tool="move"] { cursor: default; }
+.draw-canvas[data-tool="move"][data-dragging] { cursor: move; }
 /* The pixel eraser shows a circle as big as it rubs instead of a pointer. */
 .draw-canvas[data-tool="rub"] { cursor: none; }
 @media (pointer: coarse) { .draw-canvas[data-tool="rub"] { cursor: auto; } }
@@ -1331,6 +1333,36 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   outline: 1.5px dashed rgba(36, 87, 197, .6);
   background: rgba(255, 255, 255, .85);
   line-height: 1.2;
+}
+/* Subscript, superscript and vector arrow for the text being typed. */
+.draw-text-bar {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--separator), 0 4px 14px rgba(0, 0, 0, .14);
+}
+.draw-text-bar[hidden] { display: none; }
+.draw-text-bar .draw-btn { font: italic 16px "Times New Roman", var(--font-math, serif); color: var(--label); }
+.draw-text-bar sub, .draw-text-bar sup { font-size: 11px; font-style: normal; }
+.draw-text-bar .vec { position: relative; display: inline-block; padding-top: 4px; }
+.draw-text-bar .vec::before {
+  content: "";
+  position: absolute;
+  left: 1px; right: -1px; top: 1px;
+  border-top: 1.4px solid currentColor;
+}
+.draw-text-bar .vec::after {
+  content: "";
+  position: absolute;
+  right: -2px; top: -1.5px;
+  width: 4px; height: 4px;
+  border-top: 1.4px solid currentColor;
+  border-right: 1.4px solid currentColor;
+  transform: rotate(45deg);
 }
 
 /* ---------- toast ---------- */

@@ -6,6 +6,7 @@
  *   { type: 'text', color, size, x, y, text }
  *   { type: 'comp', kind, color, width, x1, y1, x2, y2 }   a circuit part drawn between two wire ends
  *   { type: 'rub', width, points: [[x, y], …] }   the pixel eraser: rubs out the ink drawn before it
+ * Lines, arrows, outlines and pen strokes may have dash: true. Text may use F_1, F_{max}, x^2 and \vec{F}.
  * The ink is drawn on a layer of its own, so the eraser takes away ink but not the grid or the paper.
  */
 (function () {
@@ -20,6 +21,7 @@
   const WIDTHS = [2, 3.5, 6];
   const TEXT_SIZES = { 2: 18, 3.5: 24, 6: 32 };
   const TYPES = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'axes', 'text', 'comp', 'rub'];
+  const DASHABLE = ['pen', 'line', 'arrow', 'rect', 'ellipse'];
   // How wide the pixel eraser rubs for each line width.
   const RUB_WIDTHS = { 2: 12, 3.5: 24, 6: 44 };
   // Circuit parts, in the order of the Finnish school symbol table.
@@ -35,6 +37,8 @@
   const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Microsoft YaHei", sans-serif';
 
   const ICONS = {
+    move: '<path d="M10 2.5v15M2.5 10h15"/><path d="M7.8 4.7L10 2.5l2.2 2.2M7.8 15.3l2.2 2.2 2.2-2.2M4.7 7.8L2.5 10l2.2 2.2M15.3 7.8l2.2 2.2-2.2 2.2"/>',
+    dash: '<path d="M2.5 10h3M8.5 10h3M14.5 10h3"/>',
     pen: '<path d="M4 16l.9-3.6 8.6-8.6a1.4 1.4 0 0 1 2 0l.7.7a1.4 1.4 0 0 1 0 2l-8.6 8.6z"/><path d="M12.3 5l2.7 2.7"/>',
     line: '<path d="M4.5 15.5l11-11"/>',
     arrow: '<path d="M4.5 15.5l11-11M9 4.5h6.5V11"/>',
@@ -52,7 +56,7 @@
   };
 
   let env = null;
-  let dialog, canvas, ctx, textInput, toolsEl, partsEl, insertBtn;
+  let dialog, canvas, ctx, textInput, textBar, toolsEl, partsEl, insertBtn;
   let shapes = [];
   let undoStack = [];
   let redoStack = [];
@@ -72,6 +76,11 @@
   let textAt = null;
   let frame = 0;
   let ink = null;       // the layer the shapes are drawn on
+  let dash = false;     // new lines and outlines are dashed
+  let selected = [];    // shapes picked with the move tool
+  let moving = null;    // { from, last, before }: a drag of the selected shapes
+  let marquee = null;   // { x1, y1, x2, y2 }: a box dragged around shapes to pick them
+  let editing = -1;     // the text shape being changed with the text tool
 
   const $ = id => document.getElementById(id);
   const r1 = v => Math.round(v * 10) / 10;
@@ -88,7 +97,21 @@
   function setColor(c) {
     color = c;
     if (textAt) { textAt.color = c; textInput.style.color = c; textInput.focus(); }
+    restyle(sh => { if (sh.type !== 'rub') sh.color = c; });
     updateButtons();
+  }
+
+  // Colour, line width and dashes chosen while shapes are picked change those shapes.
+  function restyle(change) {
+    const list = selected.filter(sh => sh.type !== 'rub');
+    if (!list.length) return;
+    const before = snapshot();
+    list.forEach(change);
+    if (snapshot() !== before) {
+      undoStack.push(before);
+      redoStack = [];
+      scheduleRedraw();
+    }
   }
 
   /* ---------- model ---------- */
@@ -107,7 +130,7 @@
           .map(p => [r1(p[0]), r1(p[1])]);
         if (!pts.length) return;
         if (sh.type === 'rub') out.push({ type: 'rub', width: num(sh.width, 2, 120) ? sh.width : 24, points: pts });
-        else out.push({ type: 'pen', color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, points: pts });
+        else out.push(dashed({ type: 'pen', color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, points: pts }, sh));
       } else if (sh.type === 'text') {
         const text = typeof sh.text === 'string' ? sh.text.slice(0, 300) : '';
         if (text && num(sh.x, -W, 2 * W) && num(sh.y, -H, 2 * H)) {
@@ -117,10 +140,15 @@
         if (sh.type === 'comp' && PARTS.indexOf(sh.kind) < 0) return;
         const o = { type: sh.type, color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, x1: r1(sh.x1), y1: r1(sh.y1), x2: r1(sh.x2), y2: r1(sh.y2) };
         if (sh.type === 'comp') o.kind = sh.kind;
-        out.push(o);
+        out.push(dashed(o, sh));
       }
     });
     return { v: 1, grid: !!s.grid, shapes: out };
+  }
+
+  function dashed(o, sh) {
+    if (sh.dash === true && DASHABLE.indexOf(o.type) >= 0) o.dash = true;
+    return o;
   }
 
   function snapshot() { return JSON.stringify(shapes); }
@@ -345,6 +373,9 @@
     c.lineWidth = sh.width || 2;
     c.lineCap = 'round';
     c.lineJoin = 'round';
+    // Dashes grow with the line, and leave room for the round ends.
+    const w = sh.width || 2;
+    c.setLineDash(sh.dash ? [w * 2.2 + 4, w * 2 + 6] : []);
     switch (sh.type) {
       case 'pen': {
         const p = sh.points;
@@ -370,6 +401,7 @@
       case 'arrow': {
         const [ex, ey] = shortened(sh.x1, sh.y1, sh.x2, sh.y2, sh.width);
         c.beginPath(); c.moveTo(sh.x1, sh.y1); c.lineTo(ex, ey); c.stroke();
+        c.setLineDash([]);
         arrowHead(c, sh.x1, sh.y1, sh.x2, sh.y2, sh.width);
         return;
       }
@@ -413,12 +445,111 @@
         drawPart(c, sh);
         return;
       case 'text':
-        c.font = sh.size + 'px ' + FONT;
-        c.textAlign = 'left';
-        c.textBaseline = 'alphabetic';
-        c.fillText(sh.text, sh.x, sh.y);
+        drawRich(c, sh);
         return;
     }
+  }
+
+  /* ---------- text with subscripts and vectors ---------- */
+
+  /*
+   * F_1 and F_{max} are subscripts, x^2 and x^{-1} superscripts, \vec{F} puts an arrow over F
+   * (vec{F} works too). Returns pieces: { text, level: -1 | 0 | 1, vec: group number or 0 }.
+   */
+  function richParts(text) {
+    const out = [];
+    let groups = 0;
+    function read(src, level, vec) {
+      let i = 0;
+      const plain = ch => {
+        const last = out[out.length - 1];
+        if (last && last.level === level && last.vec === vec) last.text += ch;
+        else out.push({ text: ch, level, vec });
+      };
+      const block = from => {
+        // {…} with nested braces, or one character
+        if (src[from] === '{') {
+          let depth = 0;
+          for (let j = from; j < src.length; j++) {
+            if (src[j] === '{') depth++;
+            else if (src[j] === '}' && --depth === 0) return { body: src.slice(from + 1, j), end: j + 1 };
+          }
+          return { body: src.slice(from + 1), end: src.length };
+        }
+        const ch = Array.from(src.slice(from))[0];
+        return ch ? { body: ch, end: from + ch.length } : null;
+      };
+      while (i < src.length) {
+        const vm = /^\\?vec\s*\{/.exec(src.slice(i));
+        if (vm && (src[i] === '\\' || !/[\p{L}]/u.test(src[i - 1] || ''))) {
+          const b = block(i + vm[0].length - 1);
+          read(b.body, level, ++groups);
+          i = b.end;
+          continue;
+        }
+        const ch = src[i];
+        if ((ch === '_' || ch === '^') && i + 1 < src.length) {
+          const b = block(i + 1);
+          read(b.body, ch === '_' ? -1 : 1, vec);
+          i = b.end;
+          continue;
+        }
+        if (ch === '\\' && /[_^{}\\]/.test(src[i + 1] || '')) { plain(src[i + 1]); i += 2; continue; }
+        const cp = Array.from(src.slice(i))[0];
+        plain(cp);
+        i += cp.length;
+      }
+    }
+    read(String(text), 0, 0);
+    return out;
+  }
+
+  // Where each piece goes: x, the baseline shift and the font size.
+  function richLayout(c, sh) {
+    const size = sh.size;
+    let x = sh.x;
+    return richParts(sh.text).map(part => {
+      const fs = part.level ? size * 0.66 : size;
+      c.font = Math.round(fs * 10) / 10 + 'px ' + FONT;
+      const w = c.measureText(part.text).width;
+      const piece = { part, x, w, fs, dy: part.level < 0 ? size * 0.24 : part.level > 0 ? -size * 0.42 : 0 };
+      x += w + (part.level ? size * 0.04 : 0);
+      return piece;
+    });
+  }
+
+  function drawRich(c, sh) {
+    c.textAlign = 'left';
+    c.textBaseline = 'alphabetic';
+    c.setLineDash([]);
+    const pieces = richLayout(c, sh);
+    pieces.forEach(p => {
+      c.font = Math.round(p.fs * 10) / 10 + 'px ' + FONT;
+      c.fillText(p.part.text, p.x, sh.y + p.dy);
+    });
+    // One arrow over each \vec{…}, from its first letter to its last.
+    const spans = new Map();
+    pieces.forEach(p => {
+      if (!p.part.vec) return;
+      const top = sh.y + p.dy - p.fs * (/[\p{Lu}\p{Nd}bdfhklt]/u.test(p.part.text) ? 0.86 : 0.62);
+      const s = spans.get(p.part.vec) || { x1: p.x, x2: p.x + p.w, top };
+      s.x2 = Math.max(s.x2, p.x + p.w);
+      s.top = Math.min(s.top, top);
+      spans.set(p.part.vec, s);
+    });
+    const lw = Math.max(1.1, sh.size / 16);
+    spans.forEach(s => {
+      const y = s.top - lw * 2;
+      const x1 = s.x1 + sh.size * 0.04, x2 = Math.max(s.x2, s.x1 + sh.size * 0.4) + sh.size * 0.02;
+      const head = Math.max(3.5, sh.size * 0.2);
+      c.lineWidth = lw;
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      c.beginPath();
+      c.moveTo(x1, y); c.lineTo(x2, y);
+      c.moveTo(x2 - head, y - head * 0.55); c.lineTo(x2, y); c.lineTo(x2 - head, y + head * 0.55);
+      c.stroke();
+    });
   }
 
   function drawGrid(c, x0, y0, x1, y1) {
@@ -460,6 +591,25 @@
       ctx.arc(rubAt.x, rubAt.y, RUB_WIDTHS[width] / 2, 0, Math.PI * 2);
       ctx.stroke();
     }
+    if (selected.length || marquee) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(36, 87, 197, .85)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      selected.forEach(sh => {
+        if (sh.type === 'rub') return;
+        const b = bounds(sh);
+        ctx.strokeRect(b[0] - 3, b[1] - 3, b[2] - b[0] + 6, b[3] - b[1] + 6);
+      });
+      if (marquee) {
+        ctx.fillStyle = 'rgba(36, 87, 197, .08)';
+        const x = Math.min(marquee.x1, marquee.x2), y = Math.min(marquee.y1, marquee.y2);
+        const w = Math.abs(marquee.x2 - marquee.x1), h = Math.abs(marquee.y2 - marquee.y1);
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeRect(x, y, w, h);
+      }
+      ctx.restore();
+    }
     if (hover) {
       ctx.strokeStyle = 'rgba(36, 87, 197, .75)';
       ctx.lineWidth = 1.5;
@@ -477,20 +627,23 @@
 
   function textWidth(sh) {
     ctx.save();
-    ctx.font = sh.size + 'px ' + FONT;
-    const w = ctx.measureText(sh.text).width;
+    const pieces = richLayout(ctx, sh);
     ctx.restore();
-    return w;
+    const last = pieces[pieces.length - 1];
+    return last ? last.x + last.w - sh.x : 0;
   }
 
   function bounds(sh) {
     const pad = (sh.width || 0) / 2 + 2;
-    if (sh.type === 'pen') {
+    if (sh.points) {
       let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
       sh.points.forEach(p => { a = Math.min(a, p[0]); b = Math.min(b, p[1]); c = Math.max(c, p[0]); d = Math.max(d, p[1]); });
       return [a - pad, b - pad, c + pad, d + pad];
     }
-    if (sh.type === 'text') return [sh.x, sh.y - sh.size, sh.x + textWidth(sh), sh.y + sh.size * 0.3];
+    if (sh.type === 'text') {
+      const raised = /\^|vec/.test(sh.text) ? sh.size * 0.35 : 0;
+      return [sh.x, sh.y - sh.size - raised, sh.x + textWidth(sh), sh.y + sh.size * 0.42];
+    }
     if (sh.type === 'comp') {
       const reach = pad + (PART_REACH[sh.kind] || 20);
       const pts = terminals(sh).concat([[sh.x2, sh.y2]]);
@@ -625,13 +778,137 @@
     }
   }
 
+  /* ---------- picking and moving ---------- */
+
+  // The topmost shape that can be seen under the point.
+  function shapeAt(p) {
+    for (let i = shapes.length - 1; i >= 0; i--) {
+      const sh = shapes[i];
+      if (sh.type === 'rub' || !hit(sh, p.x, p.y)) continue;
+      if (sh.type === 'text' || inkNear(p)) return sh;
+    }
+    return null;
+  }
+
+  function shift(sh, dx, dy) {
+    if (sh.points) sh.points = sh.points.map(q => [r1(q[0] + dx), r1(q[1] + dy)]);
+    else if (sh.type === 'text') { sh.x = r1(sh.x + dx); sh.y = r1(sh.y + dy); }
+    else { sh.x1 = r1(sh.x1 + dx); sh.y1 = r1(sh.y1 + dy); sh.x2 = r1(sh.x2 + dx); sh.y2 = r1(sh.y2 + dy); }
+  }
+
+  // The shapes lying wholly inside a dragged box, with the eraser strokes on them.
+  function shapesIn(m) {
+    const l = Math.min(m.x1, m.x2), r = Math.max(m.x1, m.x2), t = Math.min(m.y1, m.y2), b = Math.max(m.y1, m.y2);
+    return shapes.filter(sh => {
+      const bb = bounds(sh);
+      return bb[0] >= l && bb[2] <= r && bb[1] >= t && bb[3] <= b;
+    });
+  }
+
+  function select(list) {
+    selected = list;
+    // One shape picked: the toolbar shows its colour, width and dashes, so a click changes them from there.
+    const sh = list.length === 1 && list[0].type !== 'rub' ? list[0] : null;
+    if (sh) {
+      color = sh.color;
+      if (sh.type === 'text') {
+        const w = WIDTHS.find(k => TEXT_SIZES[k] === sh.size);
+        if (w) width = w;
+      } else if (WIDTHS.indexOf(sh.width) >= 0) width = sh.width;
+      if (DASHABLE.indexOf(sh.type) >= 0) dash = !!sh.dash;
+    }
+    updateButtons();
+    scheduleRedraw();
+  }
+
+  function deleteSelected() {
+    if (!selected.length) return;
+    pushUndo();
+    shapes = shapes.filter(sh => selected.indexOf(sh) < 0);
+    select([]);
+  }
+
+  function nudge(dx, dy) {
+    if (!selected.length) return;
+    pushUndo();
+    selected.forEach(sh => shift(sh, dx, dy));
+    scheduleRedraw();
+  }
+
+  function movePointerDown(e, p) {
+    const sh = shapeAt(p);
+    if (!sh) {
+      if (!e.shiftKey) selected = [];
+      marquee = { x1: p.x, y1: p.y, x2: p.x, y2: p.y, add: e.shiftKey ? selected.slice() : [] };
+      scheduleRedraw();
+      return;
+    }
+    if (e.shiftKey) {
+      // Shift-click adds a shape to the ones picked, or takes it away.
+      select(selected.indexOf(sh) >= 0 ? selected.filter(x => x !== sh) : selected.concat([sh]));
+      return;
+    }
+    if (selected.indexOf(sh) < 0) select([sh]);
+    moving = { from: p, last: { x: 0, y: 0 }, before: snapshot() };
+    canvas.dataset.dragging = '1';
+  }
+
+  function movePointerMove(e) {
+    const p = toLocal(e);
+    if (marquee) {
+      marquee.x2 = p.x;
+      marquee.y2 = p.y;
+      const inside = shapesIn(marquee);
+      selected = marquee.add.concat(inside.filter(sh => marquee.add.indexOf(sh) < 0));
+      scheduleRedraw();
+      return;
+    }
+    if (moving) {
+      let dx = p.x - moving.from.x, dy = p.y - moving.from.y;
+      // With the grid on, shapes move a whole square at a time; Shift keeps them on one line.
+      if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+      if (grid) { dx = Math.round(dx / GRID) * GRID; dy = Math.round(dy / GRID) * GRID; }
+      const sx = dx - moving.last.x, sy = dy - moving.last.y;
+      if (sx || sy) {
+        selected.forEach(sh => shift(sh, sx, sy));
+        moving.last = { x: dx, y: dy };
+        scheduleRedraw();
+      }
+      return;
+    }
+    canvas.style.cursor = e.pointerType !== 'touch' && shapeAt(p) ? 'move' : '';
+  }
+
+  function movePointerUp() {
+    if (marquee) {
+      marquee = null;
+      scheduleRedraw();
+      return;
+    }
+    if (!moving) return;
+    if (moving.before !== snapshot()) {
+      undoStack.push(moving.before);
+      redoStack = [];
+      updateButtons();
+    }
+    moving = null;
+    delete canvas.dataset.dragging;
+  }
+
   function onPointerDown(e) {
     if (e.button !== 0) return;
     if (textAt) commitText();
     e.preventDefault();
     const p = toLocal(e);
-    if (tool === 'text') { startText(snap(p)); return; }
+    if (tool === 'text') {
+      // A click on a text changes it; elsewhere a new text starts.
+      const old = shapeAt(p);
+      if (old && old.type === 'text') startText({ x: old.x, y: old.y }, old);
+      else startText(snap(p));
+      return;
+    }
     canvas.setPointerCapture(e.pointerId);
+    if (tool === 'move') { movePointerDown(e, p); return; }
     if (tool === 'eraser') {
       erasing = snapshot();
       eraseAt(p);
@@ -639,6 +916,7 @@
     }
     if (tool === 'pen') {
       current = { type: 'pen', color, width, points: [[r1(p.x), r1(p.y)]] };
+      if (dash) current.dash = true;
     } else if (tool === 'rub') {
       current = { type: 'rub', width: RUB_WIDTHS[width], points: [[r1(p.x), r1(p.y)]] };
       rubAt = p;
@@ -646,11 +924,13 @@
       const s = joins(tool) ? snapEnd(p) : snap(p);
       current = { type: tool, color, width, x1: r1(s.x), y1: r1(s.y), x2: r1(s.x), y2: r1(s.y) };
       if (tool === 'comp') current.kind = part;
+      if (dash && DASHABLE.indexOf(tool) >= 0) current.dash = true;
     }
     scheduleRedraw();
   }
 
   function onPointerMove(e) {
+    if (tool === 'move') { movePointerMove(e); return; }
     if (erasing != null) { eraseAt(toLocal(e)); return; }
     if (tool === 'rub') { rubAt = toLocal(e); if (!current) scheduleRedraw(); }
     if (!current) {
@@ -680,6 +960,7 @@
   }
 
   function onPointerUp() {
+    if (tool === 'move') { movePointerUp(); return; }
     if (erasing != null) {
       if (erasing !== snapshot()) {
         undoStack.push(erasing);
@@ -709,37 +990,66 @@
 
   /* ---------- text ---------- */
 
-  function startText(p) {
-    const size = TEXT_SIZES[width] || 18;
-    textAt = { x: r1(p.x), y: r1(p.y), size, color };
+  function startText(p, old) {
+    const size = old ? old.size : TEXT_SIZES[width] || 18;
+    textAt = { x: r1(p.x), y: r1(p.y), size, color: old ? old.color : color };
+    editing = old ? shapes.indexOf(old) : -1;
     const rect = canvas.getBoundingClientRect();
     const k = rect.width / W;
     textInput.hidden = false;
-    textInput.value = '';
+    textInput.value = old ? old.text : '';
     textInput.style.left = (canvas.offsetLeft + p.x * k) + 'px';
     textInput.style.top = (canvas.offsetTop + (p.y - size * 0.95) * k) + 'px';
     textInput.style.fontSize = (size * k) + 'px';
-    textInput.style.color = color;
+    textInput.style.color = textAt.color;
     textInput.style.fontFamily = FONT;
+    placeTextBar();
     setTimeout(() => textInput.focus(), 0);
+  }
+
+  // The buttons for a subscript, superscript and vector arrow, just above the text being typed.
+  function placeTextBar() {
+    textBar.hidden = false;
+    const top = parseFloat(textInput.style.top) - textBar.offsetHeight - 6;
+    textBar.style.left = textInput.style.left;
+    textBar.style.top = Math.max(0, top) + 'px';
+  }
+
+  // Wraps the selected letters (or puts an empty place at the caret) in _{…}, ^{…} or \vec{…}.
+  function wrapText(before) {
+    const a = textInput.selectionStart, b = textInput.selectionEnd, v = textInput.value;
+    const inner = v.slice(a, b);
+    textInput.value = v.slice(0, a) + before + '{' + inner + '}' + v.slice(b);
+    const caret = a + before.length + 1 + inner.length + (inner ? 1 : 0);
+    textInput.focus();
+    textInput.setSelectionRange(caret, caret);
   }
 
   function commitText() {
     if (!textAt) return;
     const text = textInput.value.trim();
     const at = textAt;
+    const old = editing >= 0 ? shapes[editing] : null;
     textAt = null;
+    editing = -1;
     textInput.hidden = true;
-    if (text) {
+    textBar.hidden = true;
+    if (old && old.text === text && old.color === at.color) return;
+    if (text || old) {
       pushUndo();
-      shapes.push({ type: 'text', color: at.color, size: at.size, x: at.x, y: at.y, text: text.slice(0, 300) });
+      const sh = { type: 'text', color: at.color, size: at.size, x: at.x, y: at.y, text: text.slice(0, 300) };
+      if (old && text) shapes[shapes.indexOf(old)] = sh;
+      else if (old) shapes.splice(shapes.indexOf(old), 1);
+      else shapes.push(sh);
       scheduleRedraw();
     }
   }
 
   function cancelText() {
     textAt = null;
+    editing = -1;
     textInput.hidden = true;
+    if (textBar) textBar.hidden = true;
   }
 
   /* ---------- toolbar ---------- */
@@ -767,9 +1077,18 @@
     toolsEl.innerHTML = '';
     const tools = group();
     tools.setAttribute('role', 'radiogroup');
-    [['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'],
+    [['move', 'drawMove'], ['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'],
       ['axes', 'drawAxes'], ['comp', 'drawCircuit'], ['text', 'drawText'], ['rub', 'drawRub'], ['eraser', 'drawEraser']].forEach(([name, key]) => {
-      const b = iconButton(name, t(key), () => { if (textAt) commitText(); tool = name; hover = null; rubAt = null; updateButtons(); scheduleRedraw(); }, 'tool');
+      const b = iconButton(name, t(key), () => {
+        if (textAt) commitText();
+        tool = name;
+        hover = null;
+        rubAt = null;
+        canvas.style.cursor = '';
+        if (name !== 'move') selected = [];
+        updateButtons();
+        scheduleRedraw();
+      }, 'tool');
       b.dataset.tool = name;
       b.setAttribute('role', 'radio');
       tools.appendChild(b);
@@ -833,9 +1152,23 @@
       b.title = t('drawWidths')[idx] || String(w);
       b.setAttribute('aria-label', b.title);
       b.innerHTML = '<span style="height:' + Math.max(2, w) + 'px"></span>';
-      b.addEventListener('click', () => { width = w; updateButtons(); });
+      b.addEventListener('click', () => {
+        width = w;
+        restyle(sh => {
+          if (sh.type === 'text') sh.size = TEXT_SIZES[w];
+          else sh.width = w;
+        });
+        updateButtons();
+      });
       widths.appendChild(b);
     });
+    const d = iconButton('dash', t('drawDash'), () => {
+      dash = !dash;
+      restyle(sh => { if (DASHABLE.indexOf(sh.type) >= 0) { if (dash) sh.dash = true; else delete sh.dash; } });
+      updateButtons();
+    }, 'toggle');
+    d.dataset.toggle = 'dash';
+    widths.appendChild(d);
 
     const view = group();
     const g = iconButton('grid', t('drawGrid'), () => { grid = !grid; updateButtons(); scheduleRedraw(); }, 'toggle');
@@ -851,6 +1184,7 @@
       if (!shapes.length) return;
       pushUndo();
       shapes = [];
+      selected = [];
       scheduleRedraw();
     });
     c.dataset.action = 'clear';
@@ -908,6 +1242,8 @@
     toolsEl.querySelectorAll('[data-width]').forEach(b => b.setAttribute('aria-checked', String(Number(b.dataset.width) === width)));
     const gb = toolsEl.querySelector('[data-toggle="grid"]');
     if (gb) gb.setAttribute('aria-pressed', String(grid));
+    const db = toolsEl.querySelector('[data-toggle="dash"]');
+    if (db) db.setAttribute('aria-pressed', String(dash));
     const u = toolsEl.querySelector('[data-action="undo"]');
     const r = toolsEl.querySelector('[data-action="redo"]');
     if (u) u.disabled = !undoStack.length;
@@ -920,6 +1256,7 @@
   function undo() {
     if (textAt) cancelText();
     if (!undoStack.length) return;
+    selected = [];
     redoStack.push(snapshot());
     shapes = JSON.parse(undoStack.pop());
     updateButtons();
@@ -928,6 +1265,7 @@
 
   function redo() {
     if (!redoStack.length) return;
+    selected = [];
     undoStack.push(snapshot());
     shapes = JSON.parse(redoStack.pop());
     updateButtons();
@@ -994,6 +1332,24 @@
       if (rubAt) { rubAt = null; scheduleRedraw(); }
     });
 
+    textBar = document.createElement('div');
+    textBar.className = 'draw-text-bar';
+    textBar.hidden = true;
+    [['_', 'drawSub', 'x<sub>1</sub>'], ['^', 'drawSup', 'x<sup>2</sup>'], ['\\vec', 'drawVec', '<span class="vec">F</span>']].forEach(([mark, key, label]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'draw-btn';
+      b.innerHTML = label;
+      b.title = env.t(key);
+      b.setAttribute('aria-label', b.title);
+      // Pressing must not take the focus from the text, or the text would be finished.
+      b.addEventListener('pointerdown', e => e.preventDefault());
+      b.addEventListener('mousedown', e => e.preventDefault());
+      b.addEventListener('click', () => wrapText(mark));
+      textBar.appendChild(b);
+    });
+    textInput.insertAdjacentElement('afterend', textBar);
+
     textInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); commitText(); }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelText(); }
@@ -1001,11 +1357,19 @@
     textInput.addEventListener('blur', () => setTimeout(() => { if (textAt && document.activeElement !== textInput) commitText(); }, 0));
 
     dialog.addEventListener('keydown', e => {
-      if (e.target === textInput) return;
+      if (e.target === textInput || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       if (mod && !e.shiftKey && key === 'z') { e.preventDefault(); undo(); }
       else if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { e.preventDefault(); redo(); }
+      else if (selected.length && (key === 'Delete' || key === 'Backspace')) { e.preventDefault(); deleteSelected(); }
+      else if (selected.length && key === 'Escape') { e.preventDefault(); e.stopPropagation(); select([]); }
+      else if (selected.length && /^Arrow/.test(key)) {
+        e.preventDefault();
+        const step = grid ? GRID : e.shiftKey ? 10 : 1;
+        nudge(key === 'ArrowLeft' ? -step : key === 'ArrowRight' ? step : 0, key === 'ArrowUp' ? -step : key === 'ArrowDown' ? step : 0);
+      }
+      else if (mod && key === 'a' && tool === 'move') { e.preventDefault(); select(shapes.slice()); }
     });
 
     // Ask before throwing away a changed drawing (Esc, the close button, Cancel).
@@ -1033,6 +1397,9 @@
     erasing = null;
     hover = null;
     rubAt = null;
+    selected = [];
+    moving = null;
+    marquee = null;
     target = targetImg || null;
     onDone = done;
     startJson = snapshot();
