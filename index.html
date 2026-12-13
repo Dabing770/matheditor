@@ -7,7 +7,7 @@
   <meta name="description" content="Write maths in the browser: text and formulas together, formulas typed visually or as LaTeX, saved as LaTeX or PDF.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232457c5'/%3E%3Ctext x='32' y='46' font-size='40' text-anchor='middle' fill='white' font-family='Georgia,serif'%3E%E2%88%91%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@digabi/mathquill@0.10.12/build/mathquill.css">
-  <link rel="stylesheet" href="css/style.css?v=2026-12-12">
+  <link rel="stylesheet" href="css/style.css?v=2026-12-13d">
   <script>
     window.MathJax = {
       tex: { packages: { '[+]': ['ams'] } },
@@ -19,29 +19,33 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true">∑</span>
-      <span class="brand-name" data-i18n="appName">Math Editor</span>
+    <span class="logo" aria-hidden="true">∑</span>
+    <div class="title-block">
+      <div class="title-row">
+        <span class="title-box"><input id="doc-title" class="doc-title" type="text" autocomplete="off" spellcheck="false" data-i18n-title="renameTitle"></span>
+        <span id="status" class="save-status" role="status"></span>
+      </div>
+      <nav class="actions file-actions menubar">
+        <button type="button" id="btn-docs" class="btn plain menu-item" data-i18n-title="documents">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6.25 5.25v-1a1.5 1.5 0 0 1 1.5-1.5h6.5a1.5 1.5 0 0 1 1.5 1.5v9.5a1.5 1.5 0 0 1-1.5 1.5h-1"/><path d="M3.75 7.75a1.5 1.5 0 0 1 1.5-1.5h6a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-6a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M6.25 10.25h4M6.25 13h2.5"/></svg>
+          <span class="label" data-i18n="documents">Documents</span>
+        </button>
+        <button type="button" id="btn-new" class="btn plain menu-item" data-i18n-title="new">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M11.5 2.75H5.75a1.5 1.5 0 0 0-1.5 1.5v11.5a1.5 1.5 0 0 0 1.5 1.5h8.5a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M11.5 2.75V7h4.25M10 9.75v4.5M7.75 12h4.5"/></svg>
+          <span class="label" data-i18n="new">New</span>
+        </button>
+        <button type="button" id="btn-open" class="btn plain menu-item" data-i18n-title="open">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.75 5.25a1.5 1.5 0 0 1 1.5-1.5h3.1a1 1 0 0 1 .8.4l1.2 1.6h6.4a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M2.75 8.25h14.5"/></svg>
+          <span class="label" data-i18n="open">Open .tex</span>
+        </button>
+        <input type="file" id="file-open" accept=".tex,.md,.markdown,.txt,text/plain,text/markdown,application/x-tex" hidden>
+        <button type="button" id="btn-print" class="btn plain menu-item" data-i18n-title="print">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.75 7.5V3.25h8.5V7.5"/><path d="M5.75 14.25h-1.5a1.5 1.5 0 0 1-1.5-1.5V9a1.5 1.5 0 0 1 1.5-1.5h11.5a1.5 1.5 0 0 1 1.5 1.5v3.75a1.5 1.5 0 0 1-1.5 1.5h-1.5"/><path d="M5.75 11.5h8.5v5.25h-8.5z"/></svg>
+          <span class="label" data-i18n="print">Print</span>
+        </button>
+      </nav>
     </div>
-    <nav class="actions file-actions">
-      <button type="button" id="btn-docs" class="btn plain" data-i18n-title="documents">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6.25 5.25v-1a1.5 1.5 0 0 1 1.5-1.5h6.5a1.5 1.5 0 0 1 1.5 1.5v9.5a1.5 1.5 0 0 1-1.5 1.5h-1"/><path d="M3.75 7.75a1.5 1.5 0 0 1 1.5-1.5h6a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-6a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M6.25 10.25h4M6.25 13h2.5"/></svg>
-        <span class="label" data-i18n="documents">Documents</span>
-      </button>
-      <button type="button" id="btn-new" class="btn plain" data-i18n-title="new">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M11.5 2.75H5.75a1.5 1.5 0 0 0-1.5 1.5v11.5a1.5 1.5 0 0 0 1.5 1.5h8.5a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M11.5 2.75V7h4.25M10 9.75v4.5M7.75 12h4.5"/></svg>
-        <span class="label" data-i18n="new">New</span>
-      </button>
-      <button type="button" id="btn-open" class="btn plain" data-i18n-title="open">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.75 5.25a1.5 1.5 0 0 1 1.5-1.5h3.1a1 1 0 0 1 .8.4l1.2 1.6h6.4a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M2.75 8.25h14.5"/></svg>
-        <span class="label" data-i18n="open">Open .tex</span>
-      </button>
-      <input type="file" id="file-open" accept=".tex,.txt,text/plain,application/x-tex" hidden>
-      <button type="button" id="btn-print" class="btn plain" data-i18n-title="print">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.75 7.5V3.25h8.5V7.5"/><path d="M5.75 14.25h-1.5a1.5 1.5 0 0 1-1.5-1.5V9a1.5 1.5 0 0 1 1.5-1.5h11.5a1.5 1.5 0 0 1 1.5 1.5v3.75a1.5 1.5 0 0 1-1.5 1.5h-1.5"/><path d="M5.75 11.5h8.5v5.25h-8.5z"/></svg>
-        <span class="label" data-i18n="print">Print</span>
-      </button>
-      <span class="sep" aria-hidden="true"></span>
+    <div class="actions side-actions">
       <button type="button" id="btn-history" class="btn plain icon-only" data-i18n-title="history">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.6 10a6.4 6.4 0 1 0 1.9-4.55"/><path d="M3.25 3.75v2.5h2.5"/><path d="M10 6.75V10l2.25 1.5"/></svg>
       </button>
@@ -54,7 +58,7 @@
       <button type="button" id="btn-settings" class="btn plain icon-only" data-i18n-title="settings">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.25 6.5h6.5M14.75 6.5h2M3.25 13.5h2M10.25 13.5h6.5"/><circle cx="12.25" cy="6.5" r="2.25"/><circle cx="7.75" cy="13.5" r="2.25"/></svg>
       </button>
-    </nav>
+    </div>
     <div class="actions export-actions">
       <button type="button" id="btn-pdf" class="btn gray" data-i18n-title="exportPdf">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.25v9M6.5 9 10 12.5 13.5 9"/><path d="M3.75 13v1.75a1.5 1.5 0 0 0 1.5 1.5h9.5a1.5 1.5 0 0 0 1.5-1.5V13"/></svg>
@@ -67,47 +71,55 @@
     </div>
   </header>
 
-  <div id="toolbar" class="toolbar">
-    <button type="button" id="btn-insert-math" class="insert-math" aria-keyshortcuts="Control+E">
-      <span class="sigma" aria-hidden="true">Σ</span>
-      <span class="insert-label" data-i18n="insertMath">Insert formula</span>
-      <kbd aria-hidden="true">Ctrl+E</kbd>
-    </button>
-    <div class="tb-row chars-row">
-      <div id="popular-chars" class="chars popular"></div>
-      <button type="button" id="btn-more" class="more" aria-expanded="false" aria-controls="all-chars">More symbols</button>
-      <span class="tb-sep tools-sep" aria-hidden="true"></span>
-      <button type="button" id="btn-graph" class="tool-btn" data-i18n-title="plotTitle">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 3v13.5H17"/><path d="M5.5 14.5c1.6-5.5 3.2-8.5 4.8-8.5s2.1 4.5 3.4 4.5 1.6-2.5 2.8-4.5"/></svg>
-        <span data-i18n="graph">Graph</span>
+  <div class="toolbar-dock">
+    <div id="toolbar" class="toolbar">
+      <button type="button" id="btn-insert-math" class="insert-math" aria-keyshortcuts="Control+E">
+        <span class="sigma" aria-hidden="true">Σ</span>
+        <span class="insert-label" data-i18n="insertMath">Insert formula</span>
+        <kbd aria-hidden="true">Ctrl+E</kbd>
       </button>
-      <button type="button" id="btn-draw" class="tool-btn" data-i18n-title="drawTitle">
-        <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16l.9-3.6 8.6-8.6a1.4 1.4 0 0 1 2 0l.7.7a1.4 1.4 0 0 1 0 2l-8.6 8.6z"/><path d="M12.3 5l2.7 2.7"/></svg>
-        <span data-i18n="draw">Draw</span>
-      </button>
+      <div class="tb-row chars-row">
+        <div id="popular-chars" class="chars popular"></div>
+        <button type="button" id="btn-more" class="more" aria-expanded="false" aria-controls="all-chars">More symbols</button>
+        <span class="tb-sep tools-sep" aria-hidden="true"></span>
+        <button type="button" id="btn-graph" class="tool-btn" data-i18n-title="plotTitle">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 3v13.5H17"/><path d="M5.5 14.5c1.6-5.5 3.2-8.5 4.8-8.5s2.1 4.5 3.4 4.5 1.6-2.5 2.8-4.5"/></svg>
+          <span data-i18n="graph">Graph</span>
+        </button>
+        <button type="button" id="btn-fit" class="tool-btn" data-i18n-title="fitTitle">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 3v13.5H17"/><path d="M5.5 14.5 16 5"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="10.5" cy="10.6" r="1.1"/><circle cx="13" cy="6.5" r="1.1"/></svg>
+          <span data-i18n="fit">Data</span>
+        </button>
+        <button type="button" id="btn-draw" class="tool-btn" data-i18n-title="drawTitle">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16l.9-3.6 8.6-8.6a1.4 1.4 0 0 1 2 0l.7.7a1.4 1.4 0 0 1 0 2l-8.6 8.6z"/><path d="M12.3 5l2.7 2.7"/></svg>
+          <span data-i18n="draw">Draw</span>
+        </button>
+      </div>
+      <div id="math-commands" class="tb-row commands"></div>
+      <div id="all-chars" class="tb-panel" hidden></div>
     </div>
-    <div id="math-commands" class="tb-row commands"></div>
-    <div id="all-chars" class="tb-panel" hidden></div>
   </div>
 
   <main class="workspace">
     <article class="paper">
-      <input id="doc-title" class="doc-title" type="text" autocomplete="off" spellcheck="false">
       <div id="editor" class="editor" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true"></div>
     </article>
   </main>
 
   <footer class="statusbar">
-    <span id="status"></span>
     <span id="stats"></span>
   </footer>
 
   <dialog id="latex-dialog" class="dialog wide">
     <header class="dialog-head">
-      <h2 data-i18n="latexTitle">LaTeX source</h2>
+      <h2 id="latex-title">LaTeX source</h2>
       <button type="button" class="btn close" data-close data-i18n-title="close"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
     </header>
-    <p class="hint" data-i18n="latexHint"></p>
+    <div id="export-format" class="segmented" role="radiogroup" data-i18n-title="exportFormat">
+      <button type="button" role="radio" data-format="tex">LaTeX (.tex)</button>
+      <button type="button" role="radio" data-format="md">Markdown (.md)</button>
+    </div>
+    <p class="hint" id="latex-hint"></p>
     <p class="hint" id="latex-images-hint" data-i18n="latexImagesHint" hidden></p>
     <textarea id="latex-output" class="latex-output" readonly spellcheck="false"></textarea>
     <footer class="dialog-foot">
@@ -150,6 +162,10 @@
       <div class="settings-row">
         <label for="plot-enabled" data-i18n="settingPlot">Function graphs</label>
         <input type="checkbox" id="plot-enabled" class="switch" role="switch">
+      </div>
+      <div class="settings-row">
+        <label for="fit-enabled" data-i18n="settingFit">Measurement data</label>
+        <input type="checkbox" id="fit-enabled" class="switch" role="switch">
       </div>
     </div>
     <p class="hint settings-hint" data-i18n="settingPlotHint"></p>
@@ -257,6 +273,75 @@
     </footer>
   </dialog>
 
+  <dialog id="fit-dialog" class="dialog wide tool-dialog" data-keep-open>
+    <header class="dialog-head">
+      <h2 data-i18n="fitTitle">Measurement data</h2>
+      <button type="button" class="btn close" data-close data-i18n-title="close"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
+    </header>
+    <div class="plot-layout fit-layout">
+      <div class="plot-side">
+        <div class="fit-table-wrap">
+          <table class="fit-table">
+            <thead>
+              <tr>
+                <th><span class="fit-head"><input id="fit-xname" class="field fit-name" type="text" maxlength="12" autocomplete="off" spellcheck="false" data-i18n-title="fitName"><input id="fit-xunit" class="field fit-unit" type="text" maxlength="16" autocomplete="off" spellcheck="false" data-i18n-placeholder="fitUnit" data-i18n-title="fitUnit"></span></th>
+                <th><span class="fit-head"><input id="fit-yname" class="field fit-name" type="text" maxlength="12" autocomplete="off" spellcheck="false" data-i18n-title="fitName"><input id="fit-yunit" class="field fit-unit" type="text" maxlength="16" autocomplete="off" spellcheck="false" data-i18n-placeholder="fitUnit" data-i18n-title="fitUnit"></span></th>
+              </tr>
+            </thead>
+            <tbody id="fit-rows"></tbody>
+          </table>
+        </div>
+        <div class="fit-tools">
+          <button type="button" id="fit-add" class="btn plain plot-add">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg>
+            <span data-i18n="fitAddRows">Add rows</span>
+          </button>
+          <button type="button" id="fit-import" class="btn plain plot-add" data-i18n-title="fitImportTitle">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v9M6.5 9 10 12.5 13.5 9"/><path d="M3.75 13.5v1.75a1.25 1.25 0 0 0 1.25 1.25h10a1.25 1.25 0 0 0 1.25-1.25V13.5"/></svg>
+            <span data-i18n="fitImport">Import data file</span>
+          </button>
+          <input type="file" id="fit-file" accept=".cmbl,.gambl,.qmbl,.xmbl,.ods,.csv,.tsv,.txt,application/vnd.oasis.opendocument.spreadsheet,text/csv,text/plain" hidden>
+        </div>
+        <div id="fit-import-bar" class="fit-import-bar" hidden>
+          <label id="fit-sheet-wrap"><span id="fit-sheet-label" data-i18n="fitSheet">Sheet</span> <select id="fit-sheet" class="popup"></select></label>
+          <label><span class="fit-axis">x</span> <select id="fit-xcol" class="popup"></select></label>
+          <label><span class="fit-axis">y</span> <select id="fit-ycol" class="popup"></select></label>
+        </div>
+        <div class="settings-group plot-options">
+          <div class="settings-row">
+            <label for="fit-model" data-i18n="fitModel">Fit</label>
+            <select id="fit-model" class="popup"></select>
+          </div>
+          <div class="settings-row">
+            <label for="fit-origin" data-i18n="fitOrigin">Axes from zero</label>
+            <input type="checkbox" id="fit-origin" class="switch" role="switch">
+          </div>
+          <div class="settings-row">
+            <label for="fit-grid" data-i18n="plotGrid">Grid</label>
+            <input type="checkbox" id="fit-grid" class="switch" role="switch">
+          </div>
+          <div class="settings-row">
+            <label for="fit-eq" data-i18n="fitEq">Show equation and R²</label>
+            <input type="checkbox" id="fit-eq" class="switch" role="switch">
+          </div>
+        </div>
+        <p class="hint" data-i18n="fitHelp"></p>
+        <p id="fit-error" class="hint error-text" aria-live="polite"></p>
+      </div>
+      <div class="fit-right">
+        <div id="fit-preview" class="plot-preview"></div>
+        <div class="fit-result-row">
+          <div id="fit-result" class="fit-result" aria-live="polite"></div>
+          <button type="button" id="fit-copy" class="btn gray fit-copy" data-i18n="fitCopy" hidden>Copy equation</button>
+        </div>
+      </div>
+    </div>
+    <footer class="dialog-foot">
+      <button type="button" class="btn gray" data-close data-i18n="cancel">Cancel</button>
+      <button type="button" id="fit-insert" class="btn filled" data-i18n="plotInsert">Insert</button>
+    </footer>
+  </dialog>
+
   <dialog id="draw-dialog" class="dialog wide tool-dialog" data-keep-open>
     <header class="dialog-head">
       <h2 data-i18n="drawTitle">Drawing</h2>
@@ -279,12 +364,14 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@digabi/mathquill@0.10.12/build/mathquill.min.js"></script>
   <!-- Raise ?v= on every release, so a browser never mixes a new page with old cached scripts. -->
-  <script src="js/i18n.js?v=2026-12-12"></script>
-  <script src="js/symbols.js?v=2026-12-12"></script>
-  <script src="js/latex.js?v=2026-12-12"></script>
-  <script src="js/db.js?v=2026-12-12"></script>
-  <script src="js/plot.js?v=2026-12-12"></script>
-  <script src="js/draw.js?v=2026-12-12"></script>
-  <script src="js/app.js?v=2026-12-12"></script>
+  <script src="js/i18n.js?v=2026-12-13d"></script>
+  <script src="js/symbols.js?v=2026-12-13d"></script>
+  <script src="js/latex.js?v=2026-12-13d"></script>
+  <script src="js/db.js?v=2026-12-13d"></script>
+  <script src="js/plot.js?v=2026-12-13d"></script>
+  <script src="js/draw.js?v=2026-12-13d"></script>
+  <script src="js/fit.js?v=2026-12-13d"></script>
+  <script src="js/markdown.js?v=2026-12-13d"></script>
+  <script src="js/app.js?v=2026-12-13d"></script>
 </body>
 </html>

@@ -28,7 +28,7 @@
   const SETTINGS_KEY = 'matheditor.settings.v1';
   const canPickFolder = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
   const canPickFile = window.isSecureContext && typeof window.showSaveFilePicker === 'function';
-  const settings = { useFolder: false, askEachTime: false, plot: true };
+  const settings = { useFolder: false, askEachTime: false, plot: true, fit: true, exportFormat: 'tex' };
   try { Object.assign(settings, JSON.parse(store.get(SETTINGS_KEY) || '{}')); } catch (e) { /* keep defaults */ }
   let saveFolder = null; // FileSystemDirectoryHandle, kept in IndexedDB
   const savedThisSession = new Set(); // names already written to the folder, so re-saving does not ask again
@@ -49,11 +49,11 @@
 
   function applyI18n() {
     document.documentElement.lang = t('htmlLang');
-    document.title = t('appName');
     $$('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
     $$('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', el.title); });
     $$('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
     titleInput.placeholder = t('titlePlaceholder');
+    syncTitle();
     editor.dataset.placeholder = t('editorPlaceholder');
     $('#lang-select').value = lang;
     $$('.char-group-title').forEach(el => { el.textContent = t('groups')[el.dataset.group] || ''; });
@@ -68,6 +68,14 @@
 
   const editor = $('#editor');
   const titleInput = $('#doc-title');
+  const titleBox = titleInput.parentNode;
+
+  // The name in the top bar is as wide as its text (like Google Docs); the browser tab shows it too.
+  function syncTitle() {
+    const name = titleInput.value.trim();
+    titleBox.dataset.value = titleInput.value || titleInput.placeholder || '';
+    document.title = (name || titleInput.placeholder || '') + ' – ' + t('appName');
+  }
   const toolbar = $('#toolbar');
   const popularChars = $('#popular-chars');
   const allChars = $('#all-chars');
@@ -121,6 +129,7 @@
   const FILE_TYPES = {
     pdf: { description: 'PDF', mime: 'application/pdf', ext: '.pdf' },
     tex: { description: 'LaTeX', mime: 'application/x-tex', ext: '.tex' },
+    md: { description: 'Markdown', mime: 'text/markdown', ext: '.md' },
     zip: { description: 'ZIP', mime: 'application/zip', ext: '.zip' }
   };
 
@@ -231,11 +240,13 @@
     $('#save-hint').textContent = hint;
 
     $('#plot-enabled').checked = settings.plot !== false;
+    $('#fit-enabled').checked = settings.fit !== false;
     applyToolSettings();
   }
 
   function applyToolSettings() {
     $('#btn-graph').hidden = settings.plot === false;
+    $('#btn-fit').hidden = settings.fit === false;
   }
 
   async function loadSaveFolder() {
@@ -470,6 +481,7 @@
   function restoreSnapshot(snap) {
     editor.innerHTML = snap.html;
     titleInput.value = snap.title;
+    syncTitle();
     refreshFormulas(true);
     restoreCaret(snap.caret);
     contentChanged(false);
@@ -510,14 +522,31 @@
     return (h >>> 0).toString(36) + ':' + s.length.toString(36);
   }
 
-  function countStats() {
-    const formulas = editor.querySelectorAll('img.math').length + (mathSession && mathSession.ta.value.trim() ? 1 : 0);
+  // Characters of the text, without spaces and line breaks (formulas are not counted).
+  function countChars(root) {
     let chars = 0;
-    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: n => (inMathEditor(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)
     });
-    while (walker.nextNode()) chars += walker.currentNode.nodeValue.replace(/\s/g, '').length;
-    return { formulas, chars };
+    while (walker.nextNode()) chars += Array.from(walker.currentNode.nodeValue.replace(/[\s​﻿]/g, '')).length;
+    return chars;
+  }
+
+  function countStats() {
+    const formulas = editor.querySelectorAll('img.math').length + (mathSession && mathSession.ta.value.trim() ? 1 : 0);
+    return { formulas, chars: countChars(editor) };
+  }
+
+  // The selected part of the document, when there is one: its characters and formulas.
+  function selectionStats() {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer) || inMathEditor(range.commonAncestorContainer)) return null;
+    const holder = document.createElement('div');
+    holder.appendChild(range.cloneContents());
+    $$('.math-editor', holder).forEach(w => w.remove());
+    return { chars: countChars(holder), formulas: holder.querySelectorAll('img.math').length };
   }
 
   function buildRecord() {
@@ -631,8 +660,19 @@
   }
 
   function updateStats() {
-    statsEl.textContent = t('stats', countStats());
+    const all = countStats();
+    const sel = selectionStats();
+    statsEl.textContent = sel
+      ? t('statsSelected', { chars: all.chars, formulas: all.formulas, selChars: sel.chars, selFormulas: sel.formulas })
+      : t('statsBar', all);
   }
+
+  // Selecting text shows how long that part is (one answer of several, for example).
+  let selStatsTimer = 0;
+  document.addEventListener('selectionchange', () => {
+    clearTimeout(selStatsTimer);
+    selStatsTimer = setTimeout(updateStats, 120);
+  });
 
   function updateEmptyState() {
     const empty = !editor.textContent.trim() && !editor.querySelector('img, .math-editor');
@@ -928,7 +968,7 @@
   document.addEventListener('mousedown', e => {
     if (!mathSession) return;
     if (mathSession.wrapper.contains(e.target)) return;
-    if (e.target.closest('#toolbar, dialog, .toast')) return;
+    if (e.target.closest('.toolbar-dock, dialog, .toast')) return;
     closeMathEditor({ caret: false });
   }, true);
 
@@ -1054,8 +1094,8 @@
   }
 
   // Keep focus (and the caret) where it is when pressing toolbar buttons.
-  toolbar.addEventListener('mousedown', e => {
-    if (e.target.closest('button')) e.preventDefault();
+  toolbar.parentNode.addEventListener('mousedown', e => {
+    if (e.target.closest('button') || !e.target.closest('#toolbar')) e.preventDefault();
   });
 
   moreButton.addEventListener('click', () => {
@@ -1088,10 +1128,12 @@
   });
 
   editor.addEventListener('click', e => {
-    const figure = e.target.closest && e.target.closest('img.plot, img.drawing');
+    if (swallowClick) { e.preventDefault(); return; }
+    const figure = e.target.closest && e.target.closest('img.plot, img.drawing, img.fit');
     if (figure && editor.contains(figure)) {
       e.preventDefault();
       if (figure.classList.contains('plot')) openPlot(figure);
+      else if (figure.classList.contains('fit')) openFit(figure);
       else openDrawing(figure);
       return;
     }
@@ -1107,9 +1149,11 @@
     try { return JSON.parse(img.dataset[kind] || 'null'); } catch (e) { return null; }
   }
 
-  function figureHtml(kind, spec, src, width) {
-    return '<img class="pasted ' + kind + '" src="' + escapeHtml(src) + '" width="' + Math.round(width) + '" alt=""' +
-      ' data-' + kind + '="' + escapeHtml(JSON.stringify(spec)) + '">';
+  // userWidth: a size chosen with the resize handle (it then stays when the figure is changed).
+  function figureHtml(kind, spec, src, width, userWidth) {
+    const own = Number.isInteger(userWidth) && userWidth >= 20 && userWidth <= 4000;
+    return '<img class="pasted ' + kind + '" src="' + escapeHtml(src) + '" width="' + Math.round(own ? userWidth : width) + '" alt=""' +
+      (own ? ' data-resized="1"' : '') + ' data-' + kind + '="' + escapeHtml(JSON.stringify(spec)) + '">';
   }
 
   // Puts a finished graph or drawing into the document: replaces `target`, or inserts at `range`.
@@ -1117,7 +1161,8 @@
     if (target && editor.contains(target)) {
       record();
       target.src = src;
-      target.setAttribute('width', String(Math.round(width)));
+      // A picture the user made bigger or smaller keeps that size.
+      if (!target.dataset.resized) target.setAttribute('width', String(Math.round(width)));
       target.dataset[kind] = JSON.stringify(spec);
       contentChanged();
       record();
@@ -1147,8 +1192,166 @@
       (spec, src, width, tgt) => placeFigure('drawing', spec, src, width, tgt, range));
   }
 
+  function openFit(target) {
+    if (settings.fit === false) { toast(t('fitDisabled')); return; }
+    const range = target ? null : figureRange();
+    window.ME_FIT.open(target ? readSpec(target, 'fit') : null, target,
+      (spec, src, width, tgt) => placeFigure('fit', spec, src, width, tgt, range));
+  }
+
   $('#btn-graph').addEventListener('click', () => openPlot(null));
+  $('#btn-fit').addEventListener('click', () => openFit(null));
   $('#btn-draw').addEventListener('click', () => openDrawing(null));
+
+  /* ================= resizing pictures ================= */
+
+  /*
+   * Pictures (screenshots, graphs, drawings, data charts) get a handle at the bottom right corner;
+   * dragging it changes the width, the height follows. The browser's own handles (Firefox) are turned
+   * off: they wrote the size into a style the rest of the editor did not know, and they took the click
+   * that opens a graph or drawing for editing.
+   */
+  const MIN_PICTURE = 60;
+  let resizeTarget = null;
+  let resizeDrag = null;
+  let resizeHideTimer = 0;
+  let swallowClick = false;
+  const resizer = document.createElement('div');
+  resizer.className = 'img-resizer';
+  resizer.hidden = true;
+  resizer.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(resizer);
+
+  function disableNativeResizing() {
+    try {
+      document.execCommand('enableObjectResizing', false, 'false');
+      document.execCommand('enableInlineTableEditing', false, 'false');
+    } catch (e) { /* not supported: nothing to turn off */ }
+  }
+  editor.addEventListener('focus', disableNativeResizing);
+  disableNativeResizing();
+
+  // A size set by the browser's handles (style="width: …; height: …") becomes the width attribute.
+  function adoptStyleSize(img) {
+    if (!img.style.width && !img.style.height) return false;
+    const rect = img.getBoundingClientRect();
+    const w = parseFloat(img.style.width) || rect.width;
+    img.style.removeProperty('width');
+    img.style.removeProperty('height');
+    if (!img.getAttribute('style')) img.removeAttribute('style');
+    img.removeAttribute('height');
+    if (w > 0) {
+      img.setAttribute('width', String(Math.max(MIN_PICTURE, Math.round(w))));
+      img.dataset.resized = '1';
+    }
+    return true;
+  }
+
+  function fixPictureSizes() {
+    let changed = false;
+    $$('img.pasted', editor).forEach(img => {
+      if (adoptStyleSize(img)) changed = true;
+      // A height left by the browser's handles would stretch the picture when it is exported.
+      if (img.hasAttribute('height')) { img.removeAttribute('height'); changed = true; }
+    });
+    return changed;
+  }
+
+  new MutationObserver(list => {
+    if (resizeDrag) return;
+    let changed = false;
+    list.forEach(m => { if (m.target.matches && m.target.matches('img.pasted') && adoptStyleSize(m.target)) changed = true; });
+    if (changed) contentChanged();
+  }).observe(editor, { attributes: true, attributeFilter: ['style'], subtree: true });
+
+  function placeResizer() {
+    if (!resizeTarget || !editor.contains(resizeTarget)) { resizer.hidden = true; resizeTarget = null; return; }
+    const r = resizeTarget.getBoundingClientRect();
+    if (r.width < 24 || r.bottom < 0 || r.top > window.innerHeight) { resizer.hidden = true; return; }
+    resizer.style.left = (r.right + window.scrollX - 9) + 'px';
+    resizer.style.top = (r.bottom + window.scrollY - 9) + 'px';
+    resizer.hidden = false;
+  }
+
+  function showResizer(img) {
+    clearTimeout(resizeHideTimer);
+    if (mathSession && inMathEditor(img)) return;
+    resizeTarget = img;
+    resizer.title = t('resizeHint');
+    placeResizer();
+  }
+
+  function hideResizerSoon() {
+    if (resizeDrag) return;
+    clearTimeout(resizeHideTimer);
+    resizeHideTimer = setTimeout(() => { resizer.hidden = true; resizeTarget = null; }, 350);
+  }
+
+  editor.addEventListener('pointerover', e => {
+    const img = e.target.closest && e.target.closest('img.pasted');
+    if (img && e.pointerType !== 'touch') showResizer(img);
+  });
+  editor.addEventListener('pointerout', e => {
+    if (e.target.closest && e.target.closest('img.pasted')) hideResizerSoon();
+  });
+  resizer.addEventListener('pointerenter', () => clearTimeout(resizeHideTimer));
+  resizer.addEventListener('pointerleave', hideResizerSoon);
+  window.addEventListener('scroll', () => { if (!resizer.hidden) placeResizer(); }, { passive: true });
+  window.addEventListener('resize', () => { if (!resizer.hidden) placeResizer(); });
+
+  resizer.addEventListener('pointerdown', e => {
+    if (!resizeTarget || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (mathSession) closeMathEditor({ caret: false });
+    record();
+    try { resizer.setPointerCapture(e.pointerId); } catch (err) { /* the drag still works while over the handle */ }
+    resizeDrag = { x: e.clientX, w: resizeTarget.getBoundingClientRect().width, moved: false };
+    resizer.classList.add('dragging');
+    document.body.classList.add('resizing-picture');
+  });
+  resizer.addEventListener('pointermove', e => {
+    if (!resizeDrag || !resizeTarget) return;
+    const max = editor.clientWidth || 2000;
+    const w = Math.round(Math.max(MIN_PICTURE, Math.min(max, resizeDrag.w + e.clientX - resizeDrag.x)));
+    if (Math.abs(e.clientX - resizeDrag.x) > 2) resizeDrag.moved = true;
+    resizeTarget.setAttribute('width', String(w));
+    placeResizer();
+  });
+  function endResize() {
+    if (!resizeDrag) return;
+    const moved = resizeDrag.moved;
+    resizeDrag = null;
+    resizer.classList.remove('dragging');
+    document.body.classList.remove('resizing-picture');
+    if (moved && resizeTarget) {
+      resizeTarget.dataset.resized = '1';
+      swallowClick = true;
+      setTimeout(() => { swallowClick = false; }, 0);
+      contentChanged(false);
+      record();
+    }
+  }
+  resizer.addEventListener('pointerup', endResize);
+  resizer.addEventListener('pointercancel', endResize);
+  resizer.addEventListener('lostpointercapture', endResize);
+  // Double-click the handle: back to the size the picture was made with.
+  resizer.addEventListener('dblclick', e => {
+    e.preventDefault();
+    if (!resizeTarget) return;
+    record();
+    delete resizeTarget.dataset.resized;
+    const kind = ['plot', 'fit', 'drawing'].find(k => resizeTarget.classList.contains(k));
+    let w = Math.round(resizeTarget.naturalWidth / 2);
+    if (kind === 'plot') w = window.ME_PLOT.DISPLAY_WIDTH;
+    else if (kind === 'fit') w = window.ME_FIT.DISPLAY_WIDTH;
+    else if (kind === 'drawing') w = Math.round(resizeTarget.naturalWidth / 2 * 0.82);
+    else resizeTarget.removeAttribute('width');
+    if (kind) resizeTarget.setAttribute('width', String(w));
+    contentChanged(false);
+    record();
+    placeResizer();
+  });
 
   // Copy & cut: plain text gets $…$ around formulas so it can be pasted elsewhere.
   function onCopy(e, cut) {
@@ -1175,7 +1378,7 @@
         return '<img class="math" data-latex="' + l + '" alt="' + l + '">';
       }
       if (tok.type === 'image') {
-        const kind = tok.plot ? 'plot' : tok.drawing ? 'drawing' : '';
+        const kind = tok.plot ? 'plot' : tok.drawing ? 'drawing' : tok.fit ? 'fit' : '';
         const width = /^\d{1,4}$/.test(tok.width || '') ? ' width="' + tok.width + '"' : '';
         return '<img class="pasted' + (kind ? ' ' + kind : '') + '" src="' + escapeHtml(tok.src) + '"' + width + ' alt=""' +
           (kind ? ' data-' + kind + '="' + escapeHtml(tok[kind]) + '"' : '') + '>';
@@ -1229,7 +1432,7 @@
       return;
     }
     const html = data.getData('text/html');
-    if (html && /data-(?:latex|plot|drawing)=/.test(html)) {
+    if (html && /data-(?:latex|plot|drawing|fit)=/.test(html)) {
       e.preventDefault();
       insertHtmlAtCaret(sanitizedHtmlLines(html));
       return;
@@ -1295,16 +1498,23 @@
     insertHtmlAtCaret('<img class="pasted" src="' + src + '" alt="">');
   }
 
-  titleInput.addEventListener('input', () => contentChanged());
+  titleInput.addEventListener('input', () => { syncTitle(); contentChanged(); });
+  // Clicking the name selects it all, ready to be renamed.
+  titleInput.addEventListener('focus', () => setTimeout(() => { if (document.activeElement === titleInput) titleInput.select(); }, 0));
   titleInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+    // Enter or Esc: back to where the caret was in the document.
+    if (e.key === 'Enter' || e.key === 'Escape') {
       e.preventDefault();
-      const r = document.createRange();
       ensureStructure();
-      r.setStart(editor.firstChild, 0);
-      r.collapse(true);
-      focusEditorAt(r);
+      focusEditorAt(getEditorRange());
     }
+  });
+
+  // A click on the page margins or below the text puts the caret at the end, as on a sheet of paper.
+  $('.paper').addEventListener('mousedown', e => {
+    if (e.target !== e.currentTarget || e.button !== 0) return;
+    e.preventDefault();
+    focusEditorAt(endOfDocumentRange());
   });
 
   document.addEventListener('keydown', e => {
@@ -1321,9 +1531,36 @@
     if (key === 'p') closeMathEditor({ caret: false });
   });
 
-  /* ================= LaTeX export ================= */
+  /* ================= LaTeX and Markdown export ================= */
 
   let latexExport = null;
+
+  function exportFormat() { return settings.exportFormat === 'md' ? 'md' : 'tex'; }
+
+  // Markdown: $…$ formulas; pictures go to an images folder next to the .md file (a .zip),
+  // pictures from the web keep their address.
+  function buildMarkdownExport() {
+    const lines = window.ME_LATEX.docToLines(editor);
+    const images = [];
+    const text = window.ME_MD.toMarkdown({
+      title: titleInput.value,
+      lines,
+      imageName(tok) {
+        if (/^https?:\/\//i.test(tok.src)) return tok.src.replace(/[ ()]/g, c => encodeURIComponent(c));
+        const m = /^data:image\/(png|jpe?g|gif|webp)[^,]*,/.exec(tok.src);
+        if (!m) return null;
+        const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+        const path = 'images/image-' + (images.length + 1) + '.' + ext;
+        images.push({ path, src: tok.src });
+        return path;
+      }
+    });
+    return { tex: text, images };
+  }
+
+  function buildExport() {
+    return exportFormat() === 'md' ? buildMarkdownExport() : buildLatexExport();
+  }
 
   function buildLatexExport() {
     const lines = window.ME_LATEX.docToLines(editor);
@@ -1349,14 +1586,25 @@
   }
 
   function openLatexDialog() {
-    latexExport = buildLatexExport();
+    const md = exportFormat() === 'md';
+    latexExport = buildExport();
     const dialog = $('#latex-dialog');
     $('#latex-output').value = latexExport.tex;
+    $$('#export-format [data-format]').forEach(b => b.setAttribute('aria-checked', String((b.dataset.format === 'md') === md)));
+    $('#latex-title').textContent = md ? t('mdTitle') : t('latexTitle');
+    $('#latex-hint').textContent = md ? t('mdHint') : t('latexHint');
     const hasImages = latexExport.images.length > 0;
     $('#latex-images-hint').hidden = !hasImages;
-    $('#btn-download-tex').textContent = hasImages ? t('downloadZip') : t('download');
+    $('#latex-images-hint').textContent = md ? t('mdImagesHint') : t('latexImagesHint');
+    $('#btn-download-tex').textContent = hasImages ? t('downloadZip') : md ? t('downloadMd') : t('download');
     if (!dialog.open) dialog.showModal();
   }
+
+  $$('#export-format [data-format]').forEach(b => b.addEventListener('click', () => {
+    settings.exportFormat = b.dataset.format;
+    saveSettings();
+    openLatexDialog();
+  }));
 
   async function copyText(text) {
     try {
@@ -1371,19 +1619,20 @@
   }
 
   async function downloadLatex() {
-    if (!latexExport) latexExport = buildLatexExport();
+    if (!latexExport) latexExport = buildExport();
     const base = fileBaseName();
+    const kind = exportFormat();
     const asZip = latexExport.images.length > 0;
     try {
-      const target = await chooseSaveTarget(base + (asZip ? '.zip' : '.tex'), asZip ? 'zip' : 'tex');
+      const target = await chooseSaveTarget(base + (asZip ? '.zip' : '.' + kind), asZip ? 'zip' : kind);
       if (!target) return;
       let blob;
       if (!asZip) {
-        blob = new Blob([latexExport.tex], { type: 'application/x-tex;charset=utf-8' });
+        blob = new Blob([latexExport.tex], { type: FILE_TYPES[kind].mime + ';charset=utf-8' });
       } else {
         await loadScript(LIBS.jszip);
         const zip = new window.JSZip();
-        zip.file(base + '.tex', latexExport.tex);
+        zip.file(base + '.' + kind, latexExport.tex);
         latexExport.images.forEach(img => {
           zip.file(img.path, img.src.slice(img.src.indexOf(',') + 1), { base64: true });
         });
@@ -1429,8 +1678,10 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = window.ME_LATEX.parseDocument(text, t('imageSkipped'));
-      // A .tex file opens as a new document; the one that was open stays in "Documents".
+      const isMd = /\.(md|markdown|mdown|mkd)$/i.test(file.name) || /markdown/.test(file.type);
+      const parsed = isMd ? window.ME_MD.parseMarkdown(text, t('imageSkipped'))
+        : window.ME_LATEX.parseDocument(text, t('imageSkipped'));
+      // A file opens as a new document; the one that was open stays in "Documents".
       await newDocument({ title: parsed.title || file.name.replace(/\.[^.]+$/, ''), html: linesToHtml(parsed.lines) });
       toast(t('opened', { name: file.name }));
     } catch (err) {
@@ -1450,8 +1701,10 @@
     if (mathSession) closeMathEditor({ caret: false });
     currentDoc = { id: rec.id, created: rec.created || rec.updated || Date.now() };
     titleInput.value = rec.title || '';
+    syncTitle();
     editor.innerHTML = rec.html || '';
     ensureStructure();
+    fixPictureSizes();
     refreshFormulas();
     history.stack = [];
     history.idx = -1;
@@ -1506,7 +1759,7 @@
       focusEditorAt(endOfDocumentRange());
     } else {
       if (docsOk) window.ME_DB.putDoc(rec).catch(err => console.warn(err));
-      titleInput.focus();
+      focusEditorAt(endOfDocumentRange());
     }
   }
 
@@ -1746,6 +1999,7 @@
     await maybeSnapshot(buildRecord(), 0);
     record();
     titleInput.value = item.title || '';
+    syncTitle();
     editor.innerHTML = item.html || '';
     ensureStructure();
     refreshFormulas();
@@ -1795,8 +2049,10 @@
       if (tok.type === 'math') return { m: tok.latex };
       if (tok.type === 'image') {
         try {
-          if (tok.plot) return { p: JSON.parse(tok.plot) };
-          if (tok.drawing) return { d: JSON.parse(tok.drawing) };
+          const w = tok.el && tok.el.dataset.resized && /^\d{2,4}$/.test(tok.width || '') ? { w: Number(tok.width) } : {};
+          if (tok.plot) return Object.assign({ p: JSON.parse(tok.plot) }, w);
+          if (tok.drawing) return Object.assign({ d: JSON.parse(tok.drawing) }, w);
+          if (tok.fit) return Object.assign({ q: JSON.parse(tok.fit) }, w);
         } catch (e) { /* treat as a picture */ }
         skipped++;
       }
@@ -1847,11 +2103,16 @@
           spec.fns = spec.fns.filter(f => f.latex.trim());
           if (!spec.fns.length) continue;
           const res = await window.ME_PLOT.render(spec, { scale: 2 });
-          parts.push(figureHtml('plot', spec, res.canvas.toDataURL('image/png'), window.ME_PLOT.DISPLAY_WIDTH));
+          parts.push(figureHtml('plot', spec, res.canvas.toDataURL('image/png'), window.ME_PLOT.DISPLAY_WIDTH, tok.w));
         } else if (tok && tok.d) {
           const spec = window.ME_DRAW.normalize(tok.d);
           const res = window.ME_DRAW.render(spec, 2);
-          if (res) parts.push(figureHtml('drawing', spec, res.canvas.toDataURL('image/png'), res.width));
+          if (res) parts.push(figureHtml('drawing', spec, res.canvas.toDataURL('image/png'), res.width, tok.w));
+        } else if (tok && tok.q) {
+          const spec = window.ME_FIT.normalize(tok.q);
+          if (!spec.rows.length) continue;
+          const res = await window.ME_FIT.render(spec, { scale: 2 });
+          parts.push(figureHtml('fit', spec, res.canvas.toDataURL('image/png'), window.ME_FIT.DISPLAY_WIDTH, tok.w));
         }
       }
       out.push('<div>' + (parts.join('') || '<br>') + '</div>');
@@ -1929,12 +2190,7 @@
     const lines = window.ME_LATEX.docToLines(editor);
     const page = document.createElement('div');
     page.className = 'pdf-page';
-    const title = titleInput.value.trim();
-    if (title) {
-      const h = document.createElement('h1');
-      h.textContent = title;
-      page.appendChild(h);
-    }
+    // As in Google Docs, the name is the file name and is not printed on the page.
     lines.forEach(line => {
       const div = document.createElement('div');
       div.className = 'pl';
@@ -2079,6 +2335,11 @@
     saveSettings();
     applyToolSettings();
   });
+  $('#fit-enabled').addEventListener('change', e => {
+    settings.fit = e.target.checked;
+    saveSettings();
+    applyToolSettings();
+  });
   $('#lang-select').addEventListener('change', e => {
     lang = window.ME_I18N[e.target.value] ? e.target.value : 'en';
     store.set(LANG_KEY, lang);
@@ -2163,10 +2424,12 @@
     toast,
     MQ,
     renderLatex,
-    locale: () => t('htmlLang')
+    locale: () => t('htmlLang'),
+    loadZip: () => loadScript(LIBS.jszip).then(() => window.JSZip)
   };
   window.ME_PLOT.init(figureEnv);
   window.ME_DRAW.init(figureEnv);
+  window.ME_FIT.init(figureEnv);
 
   buildToolbar();
   editor.innerHTML = '<div><br></div>';
