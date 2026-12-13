@@ -564,7 +564,9 @@
       }
     }
 
-    return { canvas, errors, spec };
+    // Where the picture puts things, so the preview can be dragged, zoomed and read with the pointer.
+    const view = { xmin, xmax, ymin, ymax, L, R, T, B, curves: curves.map(c => ({ f: c.f, color: c.color, index: c.index })) };
+    return { canvas, errors, spec, view };
   }
 
   /* ================= dialog ================= */
@@ -574,7 +576,10 @@
   let target = null;
   let onDone = null;
   let renderToken = 0;
-  let renderTimer = null;
+  let renderFrame = 0;
+  let view = null;        // the last picture's ranges and curves
+  let gesture = null;     // a drag or a pinch on the preview
+  const pointers = new Map();
 
   const $ = id => document.getElementById(id);
 
@@ -627,18 +632,184 @@
     return null;
   }
 
+  // Drawing takes a few milliseconds, so the picture follows every key and every move on the next frame.
   function scheduleRender() {
-    clearTimeout(renderTimer);
-    renderTimer = setTimeout(updatePreview, 120);
+    if (!renderFrame) renderFrame = requestAnimationFrame(() => { renderFrame = 0; updatePreview(); });
+  }
+
+  /* ---------- the preview: drag to move, wheel or two fingers to zoom, read values with the pointer ---------- */
+
+  const DEFAULT_RANGE = [-5, 5];
+
+  // Sharp at the size the preview really has on this screen (a big window, a Retina display).
+  const previewScale = () => Math.min(4, Math.max(2, Math.ceil((window.devicePixelRatio || 1) * preview.clientWidth / W)));
+
+  // A limit written with as many digits as the view needs: 2.37 rather than 2.3712904.
+  function roundFor(v, span) {
+    const step = Math.pow(10, Math.floor(Math.log10(span)) - 3);
+    return Math.round(v / step) * step;
+  }
+
+  // keepY: a change of the x-axis only leaves an automatic y-axis automatic.
+  function setRange(xmin, xmax, ymin, ymax, keepY) {
+    const sx = xmax - xmin, sy = ymax - ymin;
+    if (!(sx > 1e-9 && sx < 1e9 && sy > 1e-9 && sy < 1e9)) return;
+    $('plot-xmin').value = formatNumber(roundFor(xmin, sx));
+    $('plot-xmax').value = formatNumber(roundFor(xmax, sx));
+    const autoY = !$('plot-ymin').value.trim() && !$('plot-ymax').value.trim();
+    if (!(keepY && autoY)) {
+      $('plot-ymin').value = formatNumber(roundFor(ymin, sy));
+      $('plot-ymax').value = formatNumber(roundFor(ymax, sy));
+    }
+    $('plot-home').hidden = false;
+    scheduleRender();
+  }
+
+  // The pointer in the picture's own units (600 × 400), wherever the preview is on screen and however big.
+  function local(e) {
+    const r = preview.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+  }
+  const toX = (v, X) => v.xmin + (X - v.L) / (v.R - v.L) * (v.xmax - v.xmin);
+  const toY = (v, Y) => v.ymax - (Y - v.T) / (v.B - v.T) * (v.ymax - v.ymin);
+
+  // Zoom by k around a point of the picture, so what is under the pointer stays under it.
+  function zoomAt(v, X, Y, kx, ky) {
+    const x = toX(v, X), y = toY(v, Y);
+    setRange(x - (x - v.xmin) * kx, x + (v.xmax - x) * kx, y - (y - v.ymin) * ky, y + (v.ymax - y) * ky, ky === 1);
+  }
+
+  function startGesture() {
+    const pts = Array.from(pointers.values());
+    const v = Object.assign({}, view);
+    if (pts.length >= 2) {
+      const [a, b] = pts;
+      gesture = { v, pinch: true, d: Math.hypot(b.x - a.x, b.y - a.y) || 1, c: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+    } else gesture = { v, pinch: false, p: pts[0], moved: false };
+  }
+
+  function onPreviewDown(e) {
+    if (!view || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    try { preview.setPointerCapture(e.pointerId); } catch (err) { /* a pointer that has already gone */ }
+    pointers.set(e.pointerId, local(e));
+    startGesture();
+    hideTrace();
+    preview.classList.add('grabbing');
+  }
+
+  function onPreviewMove(e) {
+    if (!pointers.has(e.pointerId)) { trace(local(e)); return; }
+    pointers.set(e.pointerId, local(e));
+    const g = gesture, v = g.v;
+    const pts = Array.from(pointers.values());
+    if (g.pinch && pts.length >= 2) {
+      const [a, b] = pts;
+      const k = g.d / (Math.hypot(b.x - a.x, b.y - a.y) || 1);
+      const c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      // Zoom around where the fingers started, and move along with them.
+      const ux = (v.xmax - v.xmin) / (v.R - v.L), uy = (v.ymax - v.ymin) / (v.B - v.T);
+      const x0 = toX(v, g.c.x), y0 = toY(v, g.c.y);
+      const nx = (c.x - v.L) * ux * k, ny = (c.y - v.T) * uy * k;
+      const xmin = x0 - nx, ymax = y0 + ny;
+      setRange(xmin, xmin + (v.xmax - v.xmin) * k, ymax - (v.ymax - v.ymin) * k, ymax);
+      return;
+    }
+    const p = pts[0];
+    if (!g.moved && Math.hypot(p.x - g.p.x, p.y - g.p.y) < 3) return;
+    g.moved = true;
+    const dx = (p.x - g.p.x) / (v.R - v.L) * (v.xmax - v.xmin);
+    const dy = (p.y - g.p.y) / (v.B - v.T) * (v.ymax - v.ymin);
+    setRange(v.xmin - dx, v.xmax - dx, v.ymin + dy, v.ymax + dy);
+  }
+
+  function onPreviewUp(e) {
+    if (!pointers.delete(e.pointerId)) return;
+    if (pointers.size) startGesture();
+    else { gesture = null; preview.classList.remove('grabbing'); }
+  }
+
+  function onWheel(e) {
+    if (!view) return;
+    e.preventDefault();
+    const p = local(e);
+    // A trackpad pinch arrives as a wheel with Ctrl; both zoom, a little at a time.
+    // With Shift only the x-axis zooms, with Alt only the y-axis (Windows turns Shift+wheel into deltaX).
+    const d = e.deltaY || (e.shiftKey ? e.deltaX : 0);
+    const step = e.deltaMode === 1 ? d * 16 : d;
+    const k = Math.exp(Math.max(-1, Math.min(1, step * (e.ctrlKey ? 0.01 : 0.0015))));
+    zoomAt(view, p.x, p.y, e.altKey ? 1 : k, e.shiftKey ? 1 : k);
+    trace(p);
+  }
+
+  // The preview from the keyboard: arrows move (Shift: a bigger step), + and − zoom, 0 back to −5…5.
+  function onPreviewKey(e) {
+    if (!view || e.ctrlKey || e.metaKey) return;
+    const v = view, sx = v.xmax - v.xmin, sy = v.ymax - v.ymin, f = e.shiftKey ? 0.5 : 0.1;
+    const cx = (v.L + v.R) / 2, cy = (v.T + v.B) / 2;
+    const move = { ArrowLeft: [-f, 0], ArrowRight: [f, 0], ArrowUp: [0, f], ArrowDown: [0, -f] }[e.key];
+    if (move) setRange(v.xmin + move[0] * sx, v.xmax + move[0] * sx, v.ymin + move[1] * sy, v.ymax + move[1] * sy);
+    else if (e.key === '+' || e.key === '=') zoomAt(v, cx, cy, 0.8, 0.8);
+    else if (e.key === '-' || e.key === '_') zoomAt(v, cx, cy, 1.25, 1.25);
+    else if (e.key === '0' || e.key === 'Home') resetView();
+    else return;
+    e.preventDefault();
+    hideTrace();
+  }
+
+  function resetView() {
+    $('plot-xmin').value = formatNumber(DEFAULT_RANGE[0]);
+    $('plot-xmax').value = formatNumber(DEFAULT_RANGE[1]);
+    $('plot-ymin').value = '';
+    $('plot-ymax').value = '';
+    $('plot-home').hidden = true;
+    scheduleRender();
+  }
+
+  // The value of the curve under the pointer: a dot on the curve and its coordinates.
+  function trace(p) {
+    const v = view;
+    if (!v || p.x < v.L || p.x > v.R || p.y < v.T || p.y > v.B) { hideTrace(); return; }
+    const x = toX(v, p.x);
+    let best = null;
+    v.curves.forEach(c => {
+      let y;
+      try { y = c.f(x); } catch (err) { y = NaN; }
+      if (!isFinite(y)) return;
+      const Y = v.T + (v.ymax - y) / (v.ymax - v.ymin) * (v.B - v.T);
+      const d = Math.abs(Y - p.y);
+      if (Y >= v.T && Y <= v.B && d < 28 && (!best || d < best.d)) best = { d, y, Y, c };
+    });
+    if (!best) { hideTrace(); return; }
+    const r = preview.getBoundingClientRect();
+    const sx = r.width / W, sy = r.height / H;
+    const step = (v.xmax - v.xmin) / 1000, stepY = (v.ymax - v.ymin) / 1000;
+    const dot = $('plot-trace-dot'), tip = $('plot-trace-tip');
+    dot.style.transform = 'translate(' + (p.x * sx) + 'px,' + (best.Y * sy) + 'px)';
+    dot.style.borderColor = best.c.color;
+    tip.textContent = (NAMES[best.c.index] || 'f') + '(' + formatNumber(roundFor(x, step * 100)) + ') = ' + formatNumber(roundFor(best.y, stepY * 100));
+    // The label on the side with room, above the dot unless it is near the top.
+    const left = p.x * sx > r.width - 150;
+    const up = best.Y * sy > 40;
+    tip.style.transform = 'translate(' + (p.x * sx) + 'px,' + (best.Y * sy) + 'px) translate(' + (left ? 'calc(-100% - 10px)' : '10px') + ',' + (up ? 'calc(-100% - 8px)' : '8px') + ')';
+    dot.hidden = tip.hidden = false;
+  }
+
+  function hideTrace() {
+    $('plot-trace-dot').hidden = true;
+    $('plot-trace-tip').hidden = true;
   }
 
   async function updatePreview() {
     const spec = currentSpec();
     const problem = rangeProblem(spec);
     const token = ++renderToken;
-    const res = await render(problem ? Object.assign({}, spec, { xmin: -5, xmax: 5, ymin: null, ymax: null }) : spec, { scale: 2 });
+    const res = await render(problem ? Object.assign({}, spec, { xmin: -5, xmax: 5, ymin: null, ymax: null }) : spec, { scale: previewScale() });
     if (token !== renderToken) return;
-    preview.replaceChildren(res.canvas);
+    // Only the picture changes: the dot, the label and the button on top of it stay.
+    const old = preview.querySelector('canvas');
+    if (old) old.replaceWith(res.canvas); else preview.prepend(res.canvas);
+    view = problem ? null : res.view;
+    preview.classList.toggle('can-move', !!view);
     const messages = [];
     if (problem) messages.push(problem);
     res.errors.forEach(e => messages.push((NAMES[e.index] || 'f') + '(x): ' + errorText(e.error)));
@@ -700,6 +871,20 @@
     });
     ['plot-xmin', 'plot-xmax', 'plot-ymin', 'plot-ymax'].forEach(id => $(id).addEventListener('input', scheduleRender));
     ['plot-grid', 'plot-legend'].forEach(id => $(id).addEventListener('change', scheduleRender));
+    preview.addEventListener('pointerdown', onPreviewDown);
+    preview.addEventListener('pointermove', onPreviewMove);
+    preview.addEventListener('pointerup', onPreviewUp);
+    preview.addEventListener('pointercancel', onPreviewUp);
+    preview.addEventListener('pointerleave', e => { if (!pointers.size && e.pointerType !== 'touch') hideTrace(); });
+    preview.addEventListener('wheel', onWheel, { passive: false });
+    preview.addEventListener('dblclick', resetView);
+    preview.addEventListener('keydown', onPreviewKey);
+    // Ctrl+Enter inserts from anywhere in the window, as in the drawing and the data.
+    dialog.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); insertBtn.click(); }
+    });
+    $('plot-home').addEventListener('pointerdown', e => e.stopPropagation());
+    $('plot-home').addEventListener('click', resetView);
     insertBtn.addEventListener('click', async () => {
       const spec = currentSpec();
       if (rangeProblem(spec)) return;
@@ -715,7 +900,13 @@
         insertBtn.disabled = false;
       }
     });
-    dialog.addEventListener('close', () => { renderToken++; clearTimeout(renderTimer); });
+    dialog.addEventListener('close', () => {
+      renderToken++;
+      cancelAnimationFrame(renderFrame);
+      renderFrame = 0;
+      pointers.clear();
+      gesture = null;
+    });
   }
 
   // Opens the dialog for a new graph (spec null) or to change the graph in `targetImg`.
@@ -736,7 +927,12 @@
     $('plot-legend').checked = spec.legend;
     insertBtn.textContent = target ? env.t('plotUpdate') : env.t('plotInsert');
     errorEl.textContent = '';
-    preview.replaceChildren();
+    const old = preview.querySelector('canvas');
+    if (old) old.remove();
+    view = null;
+    hideTrace();
+    // The button back to the usual view shows once the view has been moved.
+    $('plot-home').hidden = spec.xmin === DEFAULT_RANGE[0] && spec.xmax === DEFAULT_RANGE[1] && spec.ymin == null;
     dialog.showModal();
     rows[0].field.focus();
     if (rows[0].field.latex()) rows[0].field.moveToRightEnd();

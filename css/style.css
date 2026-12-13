@@ -1146,6 +1146,30 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 /* ---------- graph & drawing dialogs ---------- */
 
 .dialog.tool-dialog { width: min(980px, calc(100vw - 32px)); }
+/*
+ * On a computer screen the graph and the data use the room there is: wider, the picture as big as the
+ * height allows, and only the settings column scrolls, so the picture stays in sight while it changes.
+ */
+@media (min-width: 1100px) and (min-height: 600px) {
+  .dialog.tool-dialog { width: min(1240px, calc(100vw - 64px)); }
+  #plot-dialog[open], #fit-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+  .tool-dialog > .dialog-head, .tool-dialog > .dialog-foot { flex: none; }
+  .tool-dialog .plot-layout { flex: 1 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .tool-dialog .plot-side {
+    align-self: stretch;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: -4px -8px -4px -4px;
+    padding: 4px 8px 4px 4px;
+    scrollbar-gutter: stable;
+  }
+  .tool-dialog .plot-layout { grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); }
+  .tool-dialog .fit-layout.has-calc { grid-template-columns: minmax(320px, 500px) minmax(0, 1fr); }
+  #plot-preview { width: min(100%, calc((100vh - 210px) * 1.5)); justify-self: center; }
+  .fit-right #fit-preview { width: min(100%, calc((100vh - 300px) * 1.5)); margin: 0 auto; }
+}
+.chart-preview:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .plot-layout {
   display: grid;
@@ -1189,6 +1213,47 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   overflow: hidden;
 }
 .plot-preview canvas { display: block; width: 100%; height: auto; }
+/* What the pointer finds in a preview: a dot on the curve or a ring around a measurement, with its values. */
+.chart-preview { position: relative; }
+#plot-preview.can-move { cursor: grab; touch-action: none; }
+#plot-preview.grabbing { cursor: grabbing; }
+#fit-preview.on-point { cursor: pointer; }
+.chart-dot, .chart-tip { position: absolute; left: 0; top: 0; pointer-events: none; }
+.chart-dot[hidden], .chart-tip[hidden], .chart-home[hidden] { display: none; }
+.chart-dot {
+  width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px;
+  border: 2.5px solid #2457c5; border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25);
+}
+.chart-dot.fit-ring { width: 18px; height: 18px; margin: -9px 0 0 -9px; border-width: 2px; background: transparent; box-shadow: none; }
+.chart-tip {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(20, 24, 31, .86);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+.chart-home.btn {
+  position: absolute; top: 8px; right: 8px;
+  width: 32px; min-height: 32px; padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, .82);
+  -webkit-backdrop-filter: blur(12px) saturate(180%);
+  backdrop-filter: blur(12px) saturate(180%);
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .14), 0 2px 8px rgba(0, 0, 0, .12);
+  color: #2457c5;
+  animation: chart-home-in .22s var(--ease);
+}
+.chart-home.btn:active { transform: scale(.92); }
+@keyframes chart-home-in { from { opacity: 0; transform: scale(.85); } }
+/* The line of the table whose point is looked at. */
+.fit-table tr.is-hot .fit-cell, .fit-table tr.is-hot .fit-calc-cell { box-shadow: inset 0 0 0 1.5px var(--accent); }
 
 .fit-table-wrap {
   max-height: min(42vh, 330px);
@@ -1218,7 +1283,7 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 .fit-import-bar[hidden], #fit-sheet-wrap[hidden] { display: none; }
 /* Calculated columns: worked out from a formula, so they are read, not typed. */
 @media (min-width: 761px) { .fit-layout.has-calc { grid-template-columns: minmax(300px, 470px) minmax(0, 1fr); } }
-.fit-calc-head { vertical-align: top; min-width: 118px; }
+.fit-calc-head { vertical-align: top; min-width: 140px; }
 .fit-expr-row { display: flex; align-items: center; gap: 3px; margin-top: 3px; }
 .fit-expr-row .fit-eqsign { color: var(--label-2); font-size: 13px; }
 .fit-table .field.fit-expr { flex: 1; min-width: 0; min-height: 26px; padding: 0 6px; font-family: var(--font-mono); font-size: 12px; }
@@ -1235,8 +1300,34 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   text-align: right;
   white-space: nowrap;
 }
-.fit-axes[hidden] { display: none; }
-.fit-axes:not([hidden]) + .settings-row { box-shadow: inset 0 1px 0 var(--separator); }
+/* The columns on the axes, right under the graph they change. */
+.fit-axes-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 8px; margin-top: -2px; }
+.fit-axis-pick { display: inline-flex; align-items: center; gap: 6px; color: var(--label-2); font-size: 13px; }
+.fit-axis-pick .popup { max-width: 170px; }
+#fit-axis-swap { width: 30px; min-height: 30px; }
+/* A calculated column: its button for the list of formulas, next to the one that removes it. */
+.fit-calc-tpl.btn.icon-only { width: 24px; min-height: 24px; flex: none; font-family: "Times New Roman", var(--font-math); font-style: italic; font-size: 14px; color: var(--accent-text); }
+/* The list of formulas: one tap each, the way Vernier shows them. */
+.dialog.fit-calc-dialog { width: min(540px, calc(100vw - 32px)); }
+.fit-calc-dialog .dialog-head h2 { flex: 1; }
+.fit-calc-dialog .dialog-head #fit-tpl-back { margin-left: -8px; }
+.fit-tpl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px; margin-top: 12px; }
+.fit-tpl-grid .btn { justify-content: center; min-height: 42px; padding: 0 8px; border-radius: var(--radius-s); background: var(--fill); font-family: "Times New Roman", var(--font-math); font-size: 16px; white-space: nowrap; }
+.fit-tpl-f, .fit-tpl-shape { white-space: nowrap; }
+.fit-tpl-f sup, .fit-tpl-shape sup { font-size: .72em; line-height: 0; }
+.fit-tpl-grid .btn:hover { background: var(--fill-press); }
+.fit-tpl-grid .btn:active { transform: scale(.97); }
+.fit-tpl-grid .btn.wide { grid-column: span 2; }
+.fit-tpl-grid .btn.text { font-family: inherit; font-size: 14px; }
+.fit-tpl-grid .btn.custom { font-family: inherit; font-size: 14px; color: var(--accent-text); }
+.fit-tpl-shape { margin: 10px 0 12px; font-family: "Times New Roman", var(--font-math); font-size: 22px; text-align: center; }
+.fit-tpl-fields .settings-row { min-height: 42px; }
+.fit-tpl-fields .field { width: 110px; min-height: 30px; padding: 0 8px; text-align: right; }
+.fit-tpl-fields .field.has-error { box-shadow: inset 0 0 0 1.5px var(--danger); }
+.fit-tpl-fields .popup { max-width: 200px; }
+.fit-tpl-var { font-family: "Times New Roman", var(--font-math); font-size: 17px; font-weight: 600; }
+.fit-tpl-result { margin: 12px 2px 0; color: var(--label-2); font-size: 13px; }
+.fit-tpl-result code { margin-left: 6px; padding: 2px 6px; border-radius: 6px; background: var(--fill-soft); color: var(--label); font-family: var(--font-mono); }
 .fit-group-title { margin: 14px 2px 6px; font-size: 13px; font-weight: 600; color: var(--label-2); }
 .fit-at { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 14px; }
 .fit-var { font-family: "Times New Roman", var(--font-math); font-style: italic; font-size: 16px; }
@@ -1287,6 +1378,9 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   cursor: pointer;
 }
 .draw-btn:hover { background: var(--fill); }
+/* Pressed: the button gives a little at once, before the click lands. */
+.draw-btn, .segmented button, .tool-btn { transition: background-color .12s var(--ease), transform .1s var(--ease); }
+.draw-btn:active:not(:disabled), .segmented button:active, .tool-btn:active { transform: scale(.94); }
 .draw-btn:disabled { opacity: .35; cursor: default; background: transparent; }
 .draw-btn[aria-checked="true"], .draw-btn[aria-pressed="true"] { background: var(--accent-tint-press); color: var(--accent-text); }
 .draw-btn.swatch span { width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .25); }
@@ -1312,7 +1406,7 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 /* Always 3:2, so pointer positions map straight onto the drawing; narrower on short windows. */
 .draw-canvas {
   display: block;
-  width: min(100%, max(320px, (100vh - 300px) * 1.5));
+  width: min(100%, max(320px, (100vh - var(--draw-chrome, 300px)) * 1.5));
   height: auto;
   aspect-ratio: 3 / 2;
   margin: 0 auto;

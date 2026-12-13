@@ -168,10 +168,14 @@
     asin: v => Math.asin(v) / DEG, acos: v => Math.acos(v) / DEG, atan: v => Math.atan(v) / DEG
   };
 
+  // deriv(y, x): the slope of column y against column x on each row; deriv2: its slope again.
+  const DERIVS = { deriv: 1, derivative: 1, derivaatta: 1, deriv2: 2, derivative2: 2, derivaatta2: 2 };
+
   /*
-   * A formula of the other columns, such as 1/V, p*V, s/t^2, 2s/t², sqrt(l), ln(p). Read without eval:
-   * + − · / ^ ² ³ √, brackets, the functions above, π and e; "2t" means 2·t, "0,5" is a number.
-   * known: column name → index. Returns { f(values) } or { error, name }.
+   * A formula of the other columns, such as 1/V, p*V, s/t^2, 2s/t², sqrt(l), ln(p), deriv(s, t). Read
+   * without eval: + − · / ^ ² ³ √, brackets, the functions above, π and e; "2t" means 2·t, "0,5" is a
+   * number. known: column name → index. Returns { f(values) } or { error, name }; values is the row,
+   * and values.deriv(y, x, order) gives a derivative on that row.
    */
   function compileExpr(text, known) {
     const src = String(text || '').trim();
@@ -194,7 +198,7 @@
       }
       const ch = src[i++];
       const op = { '*': '*', '·': '*', '×': '*', '⋅': '*', '/': '/', '÷': '/', '+': '+', '-': '-', '−': '-', '–': '-',
-        '^': '^', '(': '(', ')': ')', '√': '√' }[ch];
+        '^': '^', '(': '(', ')': ')', '√': '√', ',': ',', ';': ',' }[ch];
       if (op) toks.push({ t: 'op', v: op });
       else if (ch === '²' || ch === '³') toks.push({ t: 'op', v: '^' }, { t: 'num', v: ch === '²' ? 2 : 3 });
       else return { error: 'calcSyntax' };
@@ -246,6 +250,21 @@
       if (isOp(tk, '(')) { const a = expr(); expect(')'); return a; }
       if (isOp(tk, '√')) { const a = atom(); return v => Math.sqrt(a(v)); }
       if (tk.t === 'id') {
+        const order = DERIVS[tk.v.toLowerCase()];
+        if (order && isOp(peek(), '(')) {
+          p++;
+          const col = () => {
+            const c = toks[p++];
+            if (!c || c.t !== 'id') throw 'syntax';
+            if (!Object.prototype.hasOwnProperty.call(known, c.v)) throw { unknown: c.v };
+            return known[c.v];
+          };
+          const ky = col();
+          expect(',');
+          const kx = col();
+          expect(')');
+          return v => (v.deriv ? v.deriv(ky, kx, order) : NaN);
+        }
         const fn = FUNCS[tk.v.toLowerCase()];
         if (fn && isOp(peek(), '(')) { p++; const a = expr(); expect(')'); return v => fn(a(v)); }
         if (Object.prototype.hasOwnProperty.call(known, tk.v)) { const k = known[tk.v]; return v => v[k]; }
@@ -268,6 +287,20 @@
    * Every column of the table with its value on each row: the two measured ones (keys x, y) and the
    * calculated ones (c0, c1, …), which may use the measured ones and the calculated ones before them.
    */
+  // The slope on each row: from the rows on both sides, or the one next to it at the ends.
+  function derivative(ys, xs) {
+    const rows = [];
+    ys.forEach((y, j) => { if (isFinite(y) && isFinite(xs[j])) rows.push(j); });
+    const out = ys.map(() => NaN);
+    if (rows.length < 2) return out;
+    rows.forEach((j, i) => {
+      const a = rows[Math.max(0, i - 1)], b = rows[Math.min(rows.length - 1, i + 1)];
+      const dx = xs[b] - xs[a];
+      out[j] = dx ? (ys[b] - ys[a]) / dx : NaN;
+    });
+    return out;
+  }
+
   function columns(spec) {
     const cols = [
       { key: 'x', name: spec.x.name, unit: spec.x.unit, values: spec.rows.map(r => r[0]) },
@@ -279,11 +312,23 @@
     add(spec.y.name, 1);
     add('x', 0);
     add('y', 1);
+    const slopes = new Map();
+    const slope = (ky, kx, order) => {
+      const key = ky + ',' + kx + ',' + order;
+      if (!slopes.has(key)) {
+        let d = derivative(cols[ky].values, cols[kx].values);
+        if (order === 2) d = derivative(d, cols[kx].values);
+        slopes.set(key, d);
+      }
+      return slopes.get(key);
+    };
     spec.calc.forEach((c, i) => {
       const code = compileExpr(c.expr, Object.assign({}, known));
       const values = spec.rows.map((r, j) => {
         if (!code.f) return NaN;
-        const v = code.f(cols.map(col => col.values[j]));
+        const row = cols.map(col => col.values[j]);
+        row.deriv = (ky, kx, order) => slope(ky, kx, order)[j];
+        const v = code.f(row);
         return isFinite(v) ? v : NaN;
       });
       cols.push({ key: 'c' + i, name: c.name, unit: c.unit, expr: c.expr, values, error: code.f ? null : code });
@@ -774,7 +819,9 @@
       }
     }
 
-    return { canvas, result, spec, cols, ax, measured: m };
+    // Where the picture puts things, so the preview can point at a measurement.
+    const view = { xmin, xmax, ymin, ymax, L, R, T, B };
+    return { canvas, result, spec, cols, ax, measured: m, view };
   }
 
   /* ---------- spreadsheets: .ods (LibreOffice Calc, Abitti) and .csv ---------- */
@@ -1044,8 +1091,10 @@
   let target = null;
   let onDone = null;
   let renderToken = 0;
-  let renderTimer = null;
+  let renderFrame = 0;
   let lastEquation = '';
+  let shown = null;      // the last picture: { view, points: [{ X, Y, line, x, y }] }
+  let hotLine = -1;      // the line of the table the pointer or the cursor is on
   let imported = null; // { file, sheets: [{ name, grid, cols }] } from the last spreadsheet
 
   const $ = id => document.getElementById(id);
@@ -1114,12 +1163,15 @@
       '<input class="field fit-unit" data-k="unit" type="text" maxlength="16" autocomplete="off" spellcheck="false"></span>' +
       '<span class="fit-expr-row"><span class="fit-eqsign">=</span>' +
       '<input class="field fit-expr" data-k="expr" type="text" maxlength="80" autocomplete="off" spellcheck="false">' +
+      '<button type="button" class="btn plain icon-only fit-calc-tpl">ƒ</button>' +
       '<button type="button" class="btn plain icon-only fit-calc-remove"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button></span>';
     const [name, unit, expr] = ['name', 'unit', 'expr'].map(k => th.querySelector('[data-k="' + k + '"]'));
     name.title = t('fitName');
     unit.title = unit.placeholder = t('fitUnit');
     expr.title = t('fitCalcExpr');
     expr.placeholder = t('fitCalcExample');
+    th.querySelector('.fit-calc-tpl').title = t('fitTplOpen');
+    th.querySelector('.fit-calc-tpl').setAttribute('aria-label', t('fitTplOpen'));
     th.querySelector('.fit-calc-remove').title = t('fitCalcRemove');
     th.querySelector('.fit-calc-remove').setAttribute('aria-label', t('fitCalcRemove'));
     if (def) { name.value = def.name; unit.value = def.unit; expr.value = def.expr; }
@@ -1155,8 +1207,6 @@
 
   // The column choices for the axes follow the names in the table.
   function refreshAxes(cols) {
-    const has = cols.length > 2;
-    $('fit-axes').hidden = !has;
     ['fit-axis-x', 'fit-axis-y'].forEach((id, k) => {
       const sel = $(id);
       const want = sel.dataset.want || sel.value || (k ? 'y' : 'x');
@@ -1170,6 +1220,191 @@
       });
       sel.value = cols.some(c => c.key === want) ? want : (k ? 'y' : 'x');
     });
+  }
+
+  /* ---------- the list of formulas for a calculated column ---------- */
+
+  // A, B, C: numbers to choose; X, Y, Z: columns. As in Vernier Graphical Analysis.
+  const V = n => '<i>' + n + '</i>';
+  const TEMPLATES = [
+    { f: 'A*X^B', h: 'A·' + V('X') + '<sup>B</sup>', d: { A: 1, B: 2 } },
+    { f: 'A/X', h: 'A/' + V('X'), d: { A: 1 } },
+    { f: 'A*ln(X)', h: 'A ln ' + V('X'), d: { A: 1 } },
+    { f: 'A*lg(X)', h: 'A lg ' + V('X'), d: { A: 1 } },
+    { f: 'A*X+B', h: 'A·' + V('X') + ' + B', d: { A: 1, B: 0 } },
+    { f: 'A/X^B', h: 'A/' + V('X') + '<sup>B</sup>', d: { A: 1, B: 2 } },
+    { f: 'X+A', h: V('X') + ' + A', d: { A: 0 } },
+    { f: 'X*Y', h: V('X') + '·' + V('Y'), d: {} },
+    { f: 'X-Y', h: V('X') + ' − ' + V('Y'), d: {} },
+    { f: 'A*abs(X)', h: 'A·|' + V('X') + '|', d: { A: 1 } },
+    { f: 'sqrt(X^2+Y^2+Z^2)', h: '√(' + V('X') + '² + ' + V('Y') + '² + ' + V('Z') + '²)', wide: true, d: {} },
+    { f: 'A*X^B*Y^C', h: 'A·' + V('X') + '<sup>B</sup>·' + V('Y') + '<sup>C</sup>', d: { A: 1, B: 1, C: 1 } },
+    { f: 'A*X+B*Y', h: 'A·' + V('X') + ' + B·' + V('Y'), d: { A: 1, B: 1 } },
+    { f: 'A*exp(-C*X)+B', h: 'A·e<sup>−C' + V('X') + '</sup> + B', d: { A: 1, B: 0, C: 1 } },
+    { f: 'A-lg(X)', h: 'A − lg ' + V('X'), d: { A: 0 } },
+    { f: 'A/(B+X)', h: 'A/(B + ' + V('X') + ')', d: { A: 1, B: 1 } },
+    { f: 'deriv(Y,X)', name: 'fitTplDeriv', wide: true, text: true, d: {} },
+    { f: 'deriv2(Y,X)', name: 'fitTplDeriv2', wide: true, text: true, d: {} },
+  ];
+  let tplTarget = null;  // the column header the formula is for
+  let tplChosen = null;
+
+  const isIdent = s => /^[\p{L}][\p{L}\p{Nd}_]*$/u.test(s);
+
+  // The columns a calculated column may use (the ones before it), each with the name formulas know it by.
+  function usableColumns(th) {
+    const i = calcHeads().indexOf(th);
+    const cols = columns(normalize(currentSpec())).slice(0, 2 + Math.max(0, i));
+    return cols.map(c => {
+      const id = isIdent(c.name || '') ? c.name : c.key === 'x' || c.key === 'y' ? c.key : '';
+      return { id, label: (c.name || c.expr || c.key) + (c.unit ? ' (' + c.unit + ')' : ''), unit: c.unit };
+    }).filter(c => c.id);
+  }
+
+  function tplNumber(v) {
+    const text = String(v).replace('.', usesComma() ? ',' : '.');
+    return v < 0 ? '(' + text + ')' : text;
+  }
+
+  // The template with its numbers and columns put in; ones and zeros that change nothing left out.
+  function tplExpr(tpl, vals) {
+    let s = tpl.f.replace(/\b[ABCXYZ]\b/g, k => (k in vals ? vals[k] : k));
+    s = s.replace(/(^|[(+\-*/])1\*/g, '$1').replace(/\^1(?![\d.,])/g, '').replace(/\+0(?![\d.,*/^])/g, '').replace(/^0-/, '-');
+    return s;
+  }
+
+  function openTemplates(th) {
+    tplTarget = th;
+    const t = env.t;
+    const grid = $('fit-tpl-grid');
+    grid.innerHTML = '';
+    TEMPLATES.forEach(tpl => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn' + (tpl.wide ? ' wide' : '') + (tpl.text ? ' text' : '');
+      if (tpl.name) b.textContent = t(tpl.name);
+      else b.innerHTML = '<span class="fit-tpl-f">' + tpl.h + '</span>';
+      b.addEventListener('click', () => chooseTemplate(tpl));
+      grid.appendChild(b);
+    });
+    const own = document.createElement('button');
+    own.type = 'button';
+    own.className = 'btn custom';
+    own.textContent = t('fitTplCustom');
+    own.addEventListener('click', () => {
+      $('fit-calc-dialog').close();
+      th.querySelector('[data-k="expr"]').focus();
+    });
+    grid.appendChild(own);
+    showTemplateStep(false);
+    $('fit-calc-dialog').showModal();
+    grid.querySelector('button').focus();
+  }
+
+  function showTemplateStep(form) {
+    $('fit-tpl-pick').hidden = form;
+    $('fit-tpl-form').hidden = !form;
+    $('fit-tpl-back').hidden = !form;
+  }
+
+  function chooseTemplate(tpl) {
+    const t = env.t;
+    tplChosen = tpl;
+    const cols = usableColumns(tplTarget);
+    const shape = $('fit-tpl-shape');
+    if (tpl.name) shape.textContent = t(tpl.name);
+    else shape.innerHTML = tpl.h;
+    const fields = $('fit-tpl-fields');
+    fields.innerHTML = '';
+    const used = ['X', 'Y', 'Z', 'A', 'B', 'C'].filter(k => new RegExp('\\b' + k + '\\b').test(tpl.f));
+    used.forEach(k => {
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      const label = document.createElement('label');
+      label.htmlFor = 'fit-tpl-' + k;
+      label.innerHTML = '<span class="fit-tpl-var">' + k + '</span> ' + t(/[XYZ]/.test(k) ? 'fitTplColumn' : 'fitTplNumber');
+      let input;
+      if (/[XYZ]/.test(k)) {
+        input = document.createElement('select');
+        input.className = 'popup';
+        cols.forEach(c => {
+          const o = document.createElement('option');
+          o.value = c.id;
+          o.textContent = c.label;
+          input.appendChild(o);
+        });
+        // X the first column, Y the second, Z the third (or the first when there is none).
+        const pick = { X: 0, Y: 1, Z: 2 }[k];
+        input.value = (cols[pick] || cols[0] || {}).id || '';
+      } else {
+        input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'field';
+        input.inputMode = 'decimal';
+        input.autocomplete = 'off';
+        input.value = tplNumber(tpl.d[k] != null ? tpl.d[k] : 1).replace(/[()]/g, '');
+      }
+      input.id = 'fit-tpl-' + k;
+      input.dataset.k = k;
+      input.addEventListener('input', updateTemplate);
+      input.addEventListener('change', updateTemplate);
+      input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); finishTemplate(); } });
+      row.append(label, input);
+      fields.appendChild(row);
+    });
+    if (!cols.length) {
+      const note = document.createElement('p');
+      note.className = 'hint';
+      note.textContent = t('fitTplNoColumns');
+      fields.appendChild(note);
+    }
+    showTemplateStep(true);
+    updateTemplate();
+    const first = fields.querySelector('input, select');
+    if (first) first.focus();
+  }
+
+  // The numbers and columns as they stand, or null when a number cannot be read.
+  function templateValues() {
+    const vals = {};
+    let ok = true;
+    $('fit-tpl-fields').querySelectorAll('[data-k]').forEach(el => {
+      const k = el.dataset.k;
+      if (el.tagName === 'SELECT') { vals[k] = el.value; ok = ok && !!el.value; return; }
+      const v = parseNum(el.value);
+      const good = typeof v === 'number' && isFinite(v);
+      el.classList.toggle('has-error', !good);
+      if (good) vals[k] = tplNumber(v);
+      else ok = false;
+    });
+    return ok ? vals : null;
+  }
+
+  function updateTemplate() {
+    const vals = templateValues();
+    $('fit-tpl-expr').textContent = vals ? tplExpr(tplChosen, vals) : '…';
+    $('fit-tpl-ok').disabled = !vals;
+  }
+
+  function finishTemplate() {
+    const vals = templateValues();
+    const th = tplTarget;
+    if (!vals || !th || !th.isConnected) return;
+    th.querySelector('[data-k="expr"]').value = tplExpr(tplChosen, vals);
+    // A unit that follows from the columns: Y per X for a slope, X times Y for a product.
+    const unit = th.querySelector('[data-k="unit"]');
+    if (!unit.value.trim()) {
+      const cols = usableColumns(th);
+      const u = k => ((cols.find(c => c.id === vals[k]) || {}).unit || '');
+      if (/^deriv\(/.test(tplChosen.f) && (u('Y') || u('X'))) unit.value = divUnit(u('Y'), u('X'));
+      else if (/^deriv2\(/.test(tplChosen.f) && (u('Y') || u('X'))) unit.value = divUnit(u('Y'), u('X') ? u('X') + '²' : '');
+      else if (tplChosen.f === 'X*Y' && (u('X') || u('Y'))) unit.value = mulUnit(u('X'), u('Y'));
+    }
+    $('fit-calc-dialog').close();
+    // A column with no name cannot be used in other formulas: the name is asked for next.
+    const name = th.querySelector('[data-k="name"]');
+    if (!name.value.trim()) name.focus();
+    scheduleRender();
   }
 
   function readTools() {
@@ -1192,7 +1427,7 @@
       y: { name: $('fit-yname').value.trim(), unit: $('fit-yunit').value.trim() },
       rows: readRows().rows,
       calc: readCalc(),
-      axes: calcHeads().length ? [axisKey('fit-axis-x', 'x'), axisKey('fit-axis-y', 'y')] : ['x', 'y'],
+      axes: [axisKey('fit-axis-x', 'x'), axisKey('fit-axis-y', 'y')],
       tools: readTools(),
       model: modelSel.value,
       origin: $('fit-origin').checked,
@@ -1201,9 +1436,48 @@
     };
   }
 
+  // Drawing takes a few milliseconds, so the picture follows every key on the next frame.
   function scheduleRender() {
-    clearTimeout(renderTimer);
-    renderTimer = setTimeout(updatePreview, 150);
+    if (!renderFrame) renderFrame = requestAnimationFrame(() => { renderFrame = 0; updatePreview(); });
+  }
+
+  /* ---------- the preview and the table point at each other ---------- */
+
+  function localPoint(e) {
+    const r = preview.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+  }
+
+  function nearestPoint(p) {
+    let best = null;
+    (shown ? shown.points : []).forEach(q => {
+      const d = Math.hypot(q.X - p.x, q.Y - p.y);
+      if (d < 16 && (!best || d < best.d)) best = { d, q };
+    });
+    return best && best.q;
+  }
+
+  // A ring around the measurement on the line `line` of the table, with its values; the line lights up.
+  function markLine(line) {
+    if (line === hotLine) return;
+    hotLine = line;
+    Array.from(tbody.children).forEach((tr, j) => tr.classList.toggle('is-hot', j === line));
+    const q = shown && shown.points.find(pt => pt.line === line);
+    const dot = $('fit-mark-dot'), tip = $('fit-mark-tip');
+    if (!q) { dot.hidden = tip.hidden = true; return; }
+    const r = preview.getBoundingClientRect();
+    const X = q.X * r.width / W, Y = q.Y * r.height / H;
+    const label = c => (c.name || c.expr || c.key) + ' = ' + plainNum(c.values[q.row], 5) + (c.unit ? ' ' + c.unit : '');
+    tip.textContent = label(shown.ax.x) + ', ' + label(shown.ax.y);
+    dot.style.transform = 'translate(' + X + 'px,' + Y + 'px)';
+    const left = X > r.width - 170, up = Y > 40;
+    tip.style.transform = 'translate(' + X + 'px,' + Y + 'px) translate(' + (left ? 'calc(-100% - 12px)' : '12px') + ',' + (up ? 'calc(-100% - 8px)' : '8px') + ')';
+    dot.hidden = tip.hidden = false;
+  }
+
+  function lineOfFocus() {
+    const tr = document.activeElement && document.activeElement.closest && document.activeElement.closest('#fit-rows tr');
+    return tr ? Array.from(tbody.children).indexOf(tr) : -1;
   }
 
   async function updatePreview() {
@@ -1211,9 +1485,26 @@
     const read = readRows();
     const spec = currentSpec();
     const token = ++renderToken;
-    const res = await render(spec, { scale: 2 });
+    // Sharp at the size the preview really has on this screen.
+    const scale = Math.min(4, Math.max(2, Math.ceil((window.devicePixelRatio || 1) * preview.clientWidth / W)));
+    const res = await render(spec, { scale });
     if (token !== renderToken) return;
-    preview.replaceChildren(res.canvas);
+    // Only the picture changes: the ring and the label on top of it stay.
+    const old = preview.querySelector('canvas');
+    if (old) old.replaceWith(res.canvas); else preview.prepend(res.canvas);
+    // Each measurement where it is drawn, with its line in the table.
+    const v = res.view;
+    const points = [];
+    read.rowOf.forEach((row, line) => {
+      if (row < 0) return;
+      const x = res.ax.x.values[row], y = res.ax.y.values[row];
+      if (!isFinite(x) || !isFinite(y)) return;
+      points.push({ line, row, X: v.L + (x - v.xmin) / (v.xmax - v.xmin) * (v.R - v.L), Y: v.T + (v.ymax - y) / (v.ymax - v.ymin) * (v.B - v.T) });
+    });
+    shown = { view: v, points, ax: res.ax };
+    const keep = hotLine;
+    hotLine = -2;
+    markLine(keep);
     const messages = [];
     if (read.bad) messages.push(t('fitBadCells', { n: read.bad }));
     if (!spec.rows.length) messages.push(t('fitNoData'));
@@ -1364,13 +1655,21 @@
     return rows.length;
   }
 
+  // As in a spreadsheet: Enter and ↓ go down a line (a new one at the end), Shift+Enter and ↑ go up.
   function onKeydown(e) {
     const input = e.target.closest('.fit-cell');
-    if (!input || e.key !== 'Enter') return;
+    if (!input || e.ctrlKey || e.metaKey || e.altKey) return;
+    const down = (e.key === 'Enter' && !e.shiftKey) || e.key === 'ArrowDown';
+    const up = (e.key === 'Enter' && e.shiftKey) || e.key === 'ArrowUp';
+    if (!down && !up) return;
     e.preventDefault();
     const tr = input.closest('tr');
-    if (!tr.nextElementSibling) addRows(1);
-    tr.nextElementSibling.querySelectorAll('input')[Number(input.dataset.col)].focus();
+    if (down && !tr.nextElementSibling) addRows(1);
+    const next = down ? tr.nextElementSibling : tr.previousElementSibling;
+    if (!next) return;
+    const cell = next.querySelectorAll('input')[Number(input.dataset.col)];
+    cell.focus();
+    cell.select();
   }
 
   function fillModels() {
@@ -1401,6 +1700,25 @@
     tbody.addEventListener('input', scheduleRender);
     tbody.addEventListener('paste', onPaste);
     tbody.addEventListener('keydown', onKeydown);
+    // The line with the cursor shows its point; pointing at a point lights its line up, a click goes there.
+    tbody.addEventListener('focusin', () => markLine(lineOfFocus()));
+    tbody.addEventListener('focusout', () => requestAnimationFrame(() => { if (!preview.matches(':hover')) markLine(lineOfFocus()); }));
+    preview.addEventListener('pointermove', e => {
+      const q = nearestPoint(localPoint(e));
+      preview.classList.toggle('on-point', !!q);
+      markLine(q ? q.line : lineOfFocus());
+    });
+    preview.addEventListener('pointerleave', () => { preview.classList.remove('on-point'); markLine(lineOfFocus()); });
+    preview.addEventListener('click', e => {
+      const q = nearestPoint(localPoint(e));
+      if (!q) return;
+      const tr = tbody.children[q.line];
+      const input = tr && tr.querySelector('input');
+      if (!input) return;
+      tr.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      input.focus({ preventScroll: true });
+      input.select();
+    });
     ['fit-xname', 'fit-xunit', 'fit-yname', 'fit-yunit'].forEach(id => $(id).addEventListener('input', scheduleRender));
     ['fit-model', 'fit-origin', 'fit-grid', 'fit-eq', 'fit-axis-x', 'fit-axis-y'].forEach(id => $(id).addEventListener('change', scheduleRender));
     ['fit-interp', 'fit-tangent', 'fit-int-a', 'fit-int-b'].forEach(id => $(id).addEventListener('input', scheduleRender));
@@ -1409,11 +1727,29 @@
     thead.addEventListener('click', e => {
       const remove = e.target.closest('.fit-calc-remove');
       if (remove) removeCalcColumn(remove.closest('.fit-calc-head'));
+      const tpl = e.target.closest('.fit-calc-tpl');
+      if (tpl) openTemplates(tpl.closest('.fit-calc-head'));
     });
     $('fit-add-calc').addEventListener('click', () => {
       const th = addCalcColumn(null);
       if (!th) { env.toast(env.t('fitCalcMax', { n: MAX_CALC }), true); return; }
-      th.querySelector('[data-k="name"]').focus();
+      scheduleRender();
+      openTemplates(th);
+    });
+    $('fit-tpl-back').addEventListener('click', () => {
+      showTemplateStep(false);
+      $('fit-tpl-grid').querySelector('button').focus();
+    });
+    $('fit-tpl-ok').addEventListener('click', finishTemplate);
+    // Ctrl+Enter inserts from anywhere in the window.
+    dialog.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); insertBtn.click(); }
+    });
+    $('fit-axis-swap').addEventListener('click', () => {
+      const x = $('fit-axis-x'), y = $('fit-axis-y');
+      const a = x.value;
+      x.value = y.value;
+      y.value = a;
       scheduleRender();
     });
     $('fit-add').addEventListener('click', () => {
@@ -1475,7 +1811,7 @@
         insertBtn.disabled = false;
       }
     });
-    dialog.addEventListener('close', () => { renderToken++; clearTimeout(renderTimer); });
+    dialog.addEventListener('close', () => { renderToken++; cancelAnimationFrame(renderFrame); renderFrame = 0; });
   }
 
   function open(rawSpec, targetImg, done) {
@@ -1509,7 +1845,11 @@
     insertBtn.textContent = target ? env.t('plotUpdate') : env.t('plotInsert');
     errorEl.textContent = '';
     resultEl.replaceChildren();
-    preview.replaceChildren();
+    const old = preview.querySelector('canvas');
+    if (old) old.remove();
+    shown = null;
+    hotLine = -2;
+    markLine(-1);
     dialog.showModal();
     tbody.querySelector('input').focus();
     updatePreview();

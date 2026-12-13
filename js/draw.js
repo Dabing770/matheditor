@@ -87,11 +87,13 @@
   let startJson = '';
   let textAt = null;
   let frame = 0;
+  let predicted = [];   // where the pen is about to be: drawn for one frame so the line keeps up with it
   let ink = null;       // the layer the shapes are drawn on
   let dash = false;     // new lines and outlines are dashed
   let selected = [];    // shapes picked with the move tool
   let moving = null;    // { from, last, before }: a drag of the selected shapes
   let marquee = null;   // { x1, y1, x2, y2 }: a box dragged around shapes to pick them
+  let rotating = null;  // a turn of the picked shapes with the handle above them
   let editing = -1;     // the text shape being changed with the text tool
   let texMode = false;  // new text is LaTeX
   let math = null;      // the formula editor, as Ctrl+E in the document: { box, visual, preview, note, ta, mq, … }
@@ -101,6 +103,20 @@
   const $ = id => document.getElementById(id);
   const r1 = v => Math.round(v * 10) / 10;
   const num = (v, lo, hi) => typeof v === 'number' && isFinite(v) && v >= lo && v <= hi;
+  // Shapes that keep an angle (rot, degrees clockwise); the others are turned by moving their points.
+  const ROTATES = ['rect', 'ellipse', 'axes', 'text'];
+  const HANDLE_GAP = 24;   // from the picked shapes up to the turning handle
+
+  // The point (x, y) turned by the angle a (radians, clockwise on the screen) around (cx, cy).
+  function turn(x, y, cx, cy, a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return [cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c];
+  }
+
+  // What a shape with an angle turns around: the middle of its box, or the start of a text.
+  function pivotOf(sh) {
+    return sh.type === 'text' ? [sh.x, sh.y] : [(sh.x1 + sh.x2) / 2, (sh.y1 + sh.y2) / 2];
+  }
 
   function readCustomColor() {
     try {
@@ -159,12 +175,14 @@
         if (text && num(sh.x, -W, 2 * W) && num(sh.y, -H, 2 * H)) {
           const o = { type: 'text', color: c, size: num(sh.size, 8, 80) ? sh.size : 18, x: r1(sh.x), y: r1(sh.y), text };
           if (sh.tex === true) o.tex = true;
+          if (num(sh.rot, -360, 360) && sh.rot) o.rot = r1(sh.rot);
           out.push(o);
         }
       } else if (['x1', 'y1', 'x2', 'y2'].every(k => num(sh[k], -2 * W, 3 * W))) {
         if (sh.type === 'comp' && PARTS.indexOf(sh.kind) < 0) return;
         const o = { type: sh.type, color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, x1: r1(sh.x1), y1: r1(sh.y1), x2: r1(sh.x2), y2: r1(sh.y2) };
         if (sh.type === 'comp') o.kind = sh.kind;
+        if (ROTATES.indexOf(sh.type) >= 0 && num(sh.rot, -360, 360) && sh.rot) o.rot = r1(sh.rot);
         out.push(dashed(o, sh));
       }
     });
@@ -385,6 +403,17 @@
   }
 
   function drawShape(c, sh) {
+    if (!sh.rot) { drawPlain(c, sh); return; }
+    const [px, py] = pivotOf(sh);
+    c.save();
+    c.translate(px, py);
+    c.rotate(sh.rot * Math.PI / 180);
+    c.translate(-px, -py);
+    drawPlain(c, sh);
+    c.restore();
+  }
+
+  function drawPlain(c, sh) {
     if (sh.type === 'rub') {
       // Takes away what is already on the layer, whatever its colour.
       c.save();
@@ -692,7 +721,11 @@
   function redraw() {
     frame = 0;
     if (!ink) ink = document.createElement('canvas');
-    paint(ctx, current ? shapes.concat([current]) : shapes, 0, 0, W, H, SCALE, grid, ink);
+    let live = current;
+    if (current && current.type === 'pen' && predicted.length) {
+      live = Object.assign({}, current, { points: current.points.concat(predicted) });
+    }
+    paint(ctx, live ? shapes.concat([live]) : shapes, 0, 0, W, H, SCALE, grid, ink);
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
     if (rubAt) {
       ctx.strokeStyle = 'rgba(20, 24, 31, .55)';
@@ -708,9 +741,18 @@
       ctx.setLineDash([4, 3]);
       selected.forEach(sh => {
         if (sh.type === 'rub') return;
+        if (sh.rot) {
+          const q = corners(sh, plainBounds(sh), 3);
+          ctx.beginPath();
+          q.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+          ctx.closePath();
+          ctx.stroke();
+          return;
+        }
         const b = bounds(sh);
         ctx.strokeRect(b[0] - 3, b[1] - 3, b[2] - b[0] + 6, b[3] - b[1] + 6);
       });
+      drawHandle();
       if (marquee) {
         ctx.fillStyle = 'rgba(36, 87, 197, .08)';
         const x = Math.min(marquee.x1, marquee.x2), y = Math.min(marquee.y1, marquee.y2);
@@ -729,6 +771,49 @@
     }
   }
 
+  // The round handle above the picked shapes that turns them, and the angle while turning.
+  function drawHandle() {
+    const hd = rotating ? rotating.handle : handlePos();
+    if (!hd) return;
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = 'rgba(36, 87, 197, .85)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hd.x0, hd.y0);
+    ctx.lineTo(hd.x, hd.y);
+    ctx.stroke();
+    if (rotating) {
+      ctx.fillStyle = 'rgba(36, 87, 197, .85)';
+      ctx.beginPath();
+      ctx.arc(hd.x0, hd.y0, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = rotating ? '#2457c5' : '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(hd.x, hd.y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (rotating) {
+      let deg = Math.round(rotating.angle * 180 / Math.PI);
+      if (deg <= -180) deg += 360;
+      const label = (deg > 0 ? '+' : '') + deg + '°';
+      ctx.font = '600 12px ' + FONT;
+      const w = ctx.measureText(label).width + 12;
+      const lx = Math.min(W - w - 4, Math.max(4, hd.x + 12)), ly = Math.min(H - 24, Math.max(4, hd.y - 26));
+      ctx.fillStyle = 'rgba(20, 24, 31, .82)';
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(lx, ly, w, 20, 6); else ctx.rect(lx, ly, w, 20);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, lx + 6, ly + 10.5);
+    }
+    ctx.restore();
+  }
+
   function scheduleRedraw() {
     if (!frame) frame = requestAnimationFrame(redraw);
   }
@@ -743,7 +828,24 @@
     return last ? last.x + last.w - sh.x : 0;
   }
 
+  // The box around a shape, turned with it when it has an angle.
   function bounds(sh) {
+    const b = plainBounds(sh);
+    if (!sh.rot) return b;
+    const pts = corners(sh, b, 0);
+    return [Math.min(...pts.map(q => q[0])), Math.min(...pts.map(q => q[1])),
+      Math.max(...pts.map(q => q[0])), Math.max(...pts.map(q => q[1]))];
+  }
+
+  // The four corners of a shape's own box (grown by pad), turned with the shape.
+  function corners(sh, b, pad) {
+    const [px, py] = pivotOf(sh);
+    const a = (sh.rot || 0) * Math.PI / 180;
+    return [[b[0] - pad, b[1] - pad], [b[2] + pad, b[1] - pad], [b[2] + pad, b[3] + pad], [b[0] - pad, b[3] + pad]]
+      .map(q => turn(q[0], q[1], px, py, a));
+  }
+
+  function plainBounds(sh) {
     const pad = (sh.width || 0) / 2 + 2;
     if (sh.points) {
       let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
@@ -782,6 +884,11 @@
 
   function hit(sh, x, y) {
     const tol = 7 + (sh.width || 0) / 2;
+    if (sh.rot) {
+      // Turn the point back, and test it against the shape as it was drawn.
+      const [px, py] = pivotOf(sh);
+      [x, y] = turn(x, y, px, py, -sh.rot * Math.PI / 180);
+    }
     switch (sh.type) {
       case 'tri':
         return sh.points.some((p, i) => {
@@ -821,7 +928,7 @@
         return distToSegment(x, y, sh.x1 + ox, sh.y1 + oy, sh.x2 + ox, sh.y2 + oy) < near;
       }
       case 'text': {
-        const bb = bounds(sh);
+        const bb = plainBounds(sh);
         return x >= bb[0] - 4 && x <= bb[2] + 4 && y >= bb[1] - 4 && y <= bb[3] + 4;
       }
     }
@@ -944,11 +1051,141 @@
     scheduleRedraw();
   }
 
+  // The box around all the picked shapes (the eraser strokes on them do not count).
+  function selectionBox() {
+    const list = selected.filter(sh => sh.type !== 'rub');
+    if (!list.length) return null;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    list.forEach(sh => {
+      const b = bounds(sh);
+      x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]);
+    });
+    return [x0 - 3, y0 - 3, x1 + 3, y1 + 3];
+  }
+
+  // Where the turning handle is: above the picked shapes, or below them at the top of the board.
+  function handlePos() {
+    if (tool !== 'move' || moving || marquee) return null;
+    const b = selectionBox();
+    if (!b) return null;
+    const x = (b[0] + b[2]) / 2;
+    const above = b[1] - HANDLE_GAP > 10;
+    const y0 = above ? b[1] : b[3];
+    return { x, y: above ? b[1] - HANDLE_GAP : Math.min(H - 8, b[3] + HANDLE_GAP), x0: x, y0 };
+  }
+
+  // Sets sh to o (a copy of it from before the turn) turned by a radians around (cx, cy).
+  function rotateShape(sh, o, cx, cy, a) {
+    const t = (x, y) => turn(x, y, cx, cy, a).map(r1);
+    if (o.points) { sh.points = o.points.map(q => t(q[0], q[1])); return; }
+    if (ROTATES.indexOf(o.type) < 0) {
+      [sh.x1, sh.y1] = t(o.x1, o.y1);
+      [sh.x2, sh.y2] = t(o.x2, o.y2);
+      return;
+    }
+    const [px, py] = pivotOf(o);
+    const [nx, ny] = turn(px, py, cx, cy, a);
+    let deg = (o.rot || 0) + a * 180 / Math.PI;
+    deg = ((deg % 360) + 540) % 360 - 180;             // -180 … 180
+    if (o.type === 'text') {
+      sh.x = r1(nx); sh.y = r1(ny);
+    } else {
+      let hw = Math.abs(o.x2 - o.x1) / 2, hh = Math.abs(o.y2 - o.y1) / 2;
+      const right = Math.abs(deg / 90 - Math.round(deg / 90)) < 1e-6;
+      // A box or an ellipse turned by a right angle stays a plain one, with its sides swapped.
+      if (right && o.type !== 'axes') {
+        if (Math.round(deg / 90) % 2) [hw, hh] = [hh, hw];
+        deg = 0;
+      }
+      sh.x1 = r1(nx - hw); sh.x2 = r1(nx + hw); sh.y1 = r1(ny - hh); sh.y2 = r1(ny + hh);
+    }
+    deg = r1(deg);
+    if (deg) sh.rot = deg;
+    else delete sh.rot;
+  }
+
+  function rotateSelected(a) {
+    const b = selectionBox();
+    if (!b) return;
+    pushUndo();
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    selected.forEach(sh => rotateShape(sh, JSON.parse(JSON.stringify(sh)), cx, cy, a));
+    scheduleRedraw();
+  }
+
+  function rotatePointerDown(p, hd) {
+    const b = selectionBox();
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    rotating = {
+      cx, cy,
+      start: Math.atan2(p.y - cy, p.x - cx),
+      reach: Math.max(HANDLE_GAP, Math.hypot(hd.x - cx, hd.y - cy)),
+      orig: selected.map(sh => JSON.parse(JSON.stringify(sh))),
+      before: snapshot(),
+      angle: 0,
+    };
+    rotating.handle = { x: hd.x, y: hd.y, x0: cx, y0: cy };
+    canvas.dataset.dragging = '1';
+    canvas.style.cursor = 'grabbing';
+    scheduleRedraw();
+  }
+
+  function rotatePointerMove(e, p) {
+    const r = rotating;
+    let a = Math.atan2(p.y - r.cy, p.x - r.cx) - r.start;
+    a = Math.atan2(Math.sin(a), Math.cos(a));         // -π … π
+    const step = Math.PI / 12;
+    if (e.shiftKey) a = Math.round(a / step) * step;  // Shift: steps of 15°
+    else {
+      // Right angles catch the handle a little.
+      const k = Math.round(a / (Math.PI / 2)) * (Math.PI / 2);
+      if (Math.abs(a - k) < Math.PI / 60) a = k;
+    }
+    r.angle = a;
+    selected.forEach((sh, i) => rotateShape(sh, r.orig[i], r.cx, r.cy, a));
+    const dir = r.start + a;
+    r.handle = { x: r.cx + r.reach * Math.cos(dir), y: r.cy + r.reach * Math.sin(dir), x0: r.cx, y0: r.cy };
+    scheduleRedraw();
+  }
+
+  function nearHandle(p, e) {
+    const hd = handlePos();
+    return hd && Math.hypot(p.x - hd.x, p.y - hd.y) < (e.pointerType === 'touch' ? 18 : 10) ? hd : null;
+  }
+
   function deleteSelected() {
     if (!selected.length) return;
     pushUndo();
     shapes = shapes.filter(sh => selected.indexOf(sh) < 0);
     select([]);
+  }
+
+  /* ---------- copy and paste inside the drawing ---------- */
+
+  let clip = null;     // the copied shapes, as JSON
+  let pasteCount = 0;  // each paste lands a little further on
+
+  function copySelected() {
+    const list = selected.filter(sh => sh.type !== 'rub');
+    if (!list.length) return false;
+    clip = JSON.stringify(list);
+    pasteCount = 0;
+    return true;
+  }
+
+  // The copies are picked afterwards, with the move tool, so they can be put in place at once.
+  function pasteShapes(json, offset) {
+    if (!json) return;
+    pushUndo();
+    const list = JSON.parse(json);
+    list.forEach(sh => shift(sh, offset, offset));
+    shapes = shapes.concat(list);
+    if (tool !== 'move') {
+      const b = toolsEl.querySelector('[data-tool="move"]');
+      if (b) b.click();
+    }
+    select(list);
+    scheduleRedraw();
   }
 
   function nudge(dx, dy) {
@@ -959,6 +1196,8 @@
   }
 
   function movePointerDown(e, p) {
+    const hd = nearHandle(p, e);
+    if (hd) { rotatePointerDown(p, hd); return; }
     const sh = shapeAt(p);
     if (!sh) {
       if (!e.shiftKey) selected = [];
@@ -986,6 +1225,7 @@
       scheduleRedraw();
       return;
     }
+    if (rotating) { rotatePointerMove(e, p); return; }
     if (moving) {
       let dx = p.x - moving.from.x, dy = p.y - moving.from.y;
       // With the grid on, shapes move a whole square at a time; Shift keeps them on one line.
@@ -999,12 +1239,25 @@
       }
       return;
     }
-    canvas.style.cursor = e.pointerType !== 'touch' && shapeAt(p, true) ? 'move' : '';
+    if (e.pointerType === 'touch') return;
+    canvas.style.cursor = nearHandle(p, e) ? 'grab' : shapeAt(p, true) ? 'move' : '';
   }
 
   function movePointerUp() {
     if (marquee) {
       marquee = null;
+      scheduleRedraw();
+      return;
+    }
+    if (rotating) {
+      if (rotating.before !== snapshot()) {
+        undoStack.push(rotating.before);
+        redoStack = [];
+        updateButtons();
+      }
+      rotating = null;
+      delete canvas.dataset.dragging;
+      canvas.style.cursor = 'grab';
       scheduleRedraw();
       return;
     }
@@ -1175,6 +1428,10 @@
         const last = current.points[current.points.length - 1];
         if (Math.hypot(p.x - last[0], p.y - last[1]) >= 1.2) current.points.push([r1(p.x), r1(p.y)]);
       });
+      // The browser's guess of the next moves (pen and touch): shown, never kept.
+      predicted = current.type === 'pen' && e.getPredictedEvents
+        ? e.getPredictedEvents().slice(0, 2).map(ev => { const p = toLocal(ev); return [p.x, p.y]; })
+        : [];
     } else {
       const s = joins(current.type) ? snapEnd(toLocal(e)) : snap(toLocal(e));
       current.x2 = s.x;
@@ -1191,6 +1448,7 @@
   }
 
   function onPointerUp() {
+    predicted = [];
     if (tool === 'move') { movePointerUp(); return; }
     if (erasing != null) {
       if (erasing !== snapshot()) {
@@ -1464,6 +1722,7 @@
       pushUndo();
       sh = { type: 'text', color: at.color, size: at.size, x: at.x, y: at.y, text: text.slice(0, 300) };
       if (texMode) sh.tex = true;
+      if (old && old.rot) sh.rot = old.rot;
       if (old && text) shapes[shapes.indexOf(old)] = sh;
       else if (old) shapes.splice(shapes.indexOf(old), 1);
       else shapes.push(sh);
@@ -1523,6 +1782,17 @@
     return g;
   }
 
+  // One key per tool, the way drawing programs do it; the key shows in the tool's tooltip.
+  const TOOL_KEYS = { v: 'move', p: 'pen', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text', e: 'eraser' };
+  const keyOf = name => Object.keys(TOOL_KEYS).find(k => TOOL_KEYS[k] === name);
+
+  // The drawing as big as the window lets it be, with the toolbar and the buttons still on screen.
+  function fitCanvas() {
+    if (!dialog.open) return;
+    const chrome = dialog.scrollHeight - canvas.getBoundingClientRect().height;
+    dialog.style.setProperty('--draw-chrome', Math.ceil(chrome + 50) + 'px');
+  }
+
   function buildTools() {
     const t = env.t;
     toolsEl.innerHTML = '';
@@ -1530,7 +1800,8 @@
     tools.setAttribute('role', 'radiogroup');
     [['move', 'drawMove'], ['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'], ['tri', 'drawTri'],
       ['axes', 'drawAxes'], ['comp', 'drawCircuit'], ['text', 'drawText'], ['rub', 'drawRub'], ['eraser', 'drawEraser']].forEach(([name, key]) => {
-      const b = iconButton(name, t(key), () => {
+      const k = keyOf(name);
+      const b = iconButton(name, t(key) + (k ? '  (' + k.toUpperCase() + ')' : ''), () => {
         if (textAt) commitText();
         cancelTri();
         tool = name;
@@ -1853,6 +2124,10 @@
     });
     textInput.addEventListener('blur', finishWhenLeft);
 
+    // The toolbar grows a line for the circuit parts or the triangle kinds: the drawing makes room.
+    if (window.ResizeObserver) new ResizeObserver(fitCanvas).observe(toolsEl);
+    window.addEventListener('resize', fitCanvas);
+
     dialog.addEventListener('keydown', e => {
       if (e.target === textInput || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -1863,12 +2138,22 @@
       else if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { e.preventDefault(); redo(); }
       else if (selected.length && (key === 'Delete' || key === 'Backspace')) { e.preventDefault(); deleteSelected(); }
       else if (selected.length && key === 'Escape') { e.preventDefault(); e.stopPropagation(); select([]); }
+      else if (selected.length && !mod && !e.altKey && key === 'r') { e.preventDefault(); rotateSelected((e.shiftKey ? -1 : 1) * Math.PI / 2); }
       else if (selected.length && /^Arrow/.test(key)) {
         e.preventDefault();
         const step = grid ? GRID : e.shiftKey ? 10 : 1;
         nudge(key === 'ArrowLeft' ? -step : key === 'ArrowRight' ? step : 0, key === 'ArrowUp' ? -step : key === 'ArrowDown' ? step : 0);
       }
       else if (mod && key === 'a' && tool === 'move') { e.preventDefault(); select(shapes.slice()); }
+      else if (mod && key === 'c' && selected.length) { if (copySelected()) e.preventDefault(); }
+      else if (mod && key === 'x' && selected.length) { if (copySelected()) { e.preventDefault(); deleteSelected(); } }
+      else if (mod && key === 'v' && clip) { e.preventDefault(); pasteCount++; pasteShapes(clip, 16 * pasteCount); }
+      else if (mod && key === 'd' && selected.length) { e.preventDefault(); const was = clip; if (copySelected()) pasteShapes(clip, 16); clip = was; }
+      else if (mod && key === 'Enter') { e.preventDefault(); insertBtn.click(); }
+      else if (!mod && !e.altKey && !e.shiftKey && TOOL_KEYS[key] && !(key === 'r' && selected.length)) {
+        const b = toolsEl.querySelector('[data-tool="' + TOOL_KEYS[key] + '"]');
+        if (b) { e.preventDefault(); b.click(); }
+      }
     });
 
     // Ask before throwing away a changed drawing (Esc, the close button, Cancel).
@@ -1899,7 +2184,9 @@
     rubAt = null;
     selected = [];
     moving = null;
+    rotating = null;
     marquee = null;
+    predicted = [];
     target = targetImg || null;
     onDone = done;
     startJson = snapshot();
@@ -1909,6 +2196,7 @@
     insertBtn.textContent = target ? env.t('drawUpdate') : env.t('drawInsert');
     redraw();
     dialog.showModal();
+    fitCanvas();
   }
 
   window.ME_DRAW = { init, open, render: renderSpec, prepare, normalize };
