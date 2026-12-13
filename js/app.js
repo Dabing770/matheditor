@@ -3160,6 +3160,7 @@
           parts.push(figureHtml('plot', spec, res.canvas.toDataURL('image/png'), window.ME_PLOT.DISPLAY_WIDTH, tok.w));
         } else if (tok && tok.d) {
           const spec = window.ME_DRAW.normalize(tok.d);
+          await window.ME_DRAW.prepare(spec);
           const res = window.ME_DRAW.render(spec, 2);
           if (res) parts.push(figureHtml('drawing', spec, res.canvas.toDataURL('image/png'), res.width, tok.w));
         } else if (tok && tok.q) {
@@ -3482,6 +3483,8 @@
     toast,
     MQ,
     renderLatex,
+    toMathQuill,
+    isLossy,
     locale: () => t('htmlLang'),
     loadZip: () => loadScript(LIBS.jszip).then(() => window.JSZip)
   };

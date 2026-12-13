@@ -6,7 +6,10 @@
  *   { type: 'text', color, size, x, y, text }
  *   { type: 'comp', kind, color, width, x1, y1, x2, y2 }   a circuit part drawn between two wire ends
  *   { type: 'rub', width, points: [[x, y], …] }   the pixel eraser: rubs out the ink drawn before it
- * Lines, arrows, outlines and pen strokes may have dash: true. Text may use F_1, F_{max}, x^2 and \vec{F}.
+ *   { type: 'tri', color, width, points: [[x, y], [x, y], [x, y]], kind }   a triangle; kind 'right' marks
+ *     its right angle, 'iso' and 'equi' (isosceles, equilateral) only say how it was drawn
+ * Lines, arrows, outlines and pen strokes may have dash: true. Text may use F_1, F_{max}, x^2 and \vec{F};
+ * text with tex: true is a LaTeX formula, typeset with MathJax.
  * The ink is drawn on a layer of its own, so the eraser takes away ink but not the grid or the paper.
  */
 (function () {
@@ -20,8 +23,10 @@
   const CUSTOM_KEY = 'matheditor.drawColor';
   const WIDTHS = [2, 3.5, 6];
   const TEXT_SIZES = { 2: 18, 3.5: 24, 6: 32 };
-  const TYPES = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'axes', 'text', 'comp', 'rub'];
-  const DASHABLE = ['pen', 'line', 'arrow', 'rect', 'ellipse'];
+  const TYPES = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'tri', 'axes', 'text', 'comp', 'rub'];
+  const DASHABLE = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'tri'];
+  const MATH_SCALE = 1.1;
+  const TRI_KINDS = ['free', 'right', 'iso', 'equi'];  // as in the document: Computer Modern looks smaller than the text font
   // How wide the pixel eraser rubs for each line width.
   const RUB_WIDTHS = { 2: 12, 3.5: 24, 6: 44 };
   // Circuit parts, in the order of the Finnish school symbol table.
@@ -44,6 +49,11 @@
     arrow: '<path d="M4.5 15.5l11-11M9 4.5h6.5V11"/>',
     rect: '<path d="M3.5 5.5h13v9h-13z"/>',
     ellipse: '<ellipse cx="10" cy="10" rx="7" ry="5"/>',
+    tri: '<path d="M10 3.8l7 12.4H3z"/>',
+    triFree: '<path d="M3.5 16l4-11.5 9 11.5z"/>',
+    triRight: '<path d="M4 16V4.5L16.5 16z"/><path d="M4 12.3h3.7V16"/>',
+    triIso: '<path d="M10 3.5L16 16H4z"/><path d="M5.6 9.1l2.8 1.3M14.4 9.1l-2.8 1.3"/>',
+    triEqui: '<path d="M10 3.5l7 12.5H3z"/><path d="M5.3 9.1l2.4 1.3M14.7 9.1l-2.4 1.3M10 14.6v2.8"/>',
     axes: '<path d="M4.5 16V3.5M4.5 15.5H17M3 5l1.5-1.5L6 5M15.5 14l1.5 1.5-1.5 1.5"/>',
     text: '<path d="M4.5 5.5V4h11v1.5M10 4v12M7.5 16h5"/>',
     rub: '<path d="M8.5 16.25h7.5"/><path d="M3.9 11.6l7.2-7.2a1.5 1.5 0 0 1 2.1 0l2.4 2.4a1.5 1.5 0 0 1 0 2.1L9.4 15.1H7.4z"/><path d="M7 8.5l4.5 4.5"/>',
@@ -62,6 +72,8 @@
   let redoStack = [];
   let tool = 'pen';
   let part = 'resistor';
+  let triKind = 'free';
+  let triEl = null;      // the row of triangle kinds under the toolbar
   let hover = null;     // a wire end under the pointer, shown with a ring
   let rubAt = null;     // where the pixel eraser is, shown as a circle of its size
   let color = COLORS[0];
@@ -81,6 +93,10 @@
   let moving = null;    // { from, last, before }: a drag of the selected shapes
   let marquee = null;   // { x1, y1, x2, y2 }: a box dragged around shapes to pick them
   let editing = -1;     // the text shape being changed with the text tool
+  let texMode = false;  // new text is LaTeX
+  let math = null;      // the formula editor, as Ctrl+E in the document: { box, visual, preview, note, ta, mq, … }
+  let lastPoint = null; // where the pointer last was over the canvas (Ctrl+E starts a formula there)
+  const texCache = new Map(); // colour + LaTeX → { state: 'wait' | 'ok' | 'bad', img, w, h, v, promise }
 
   const $ = id => document.getElementById(id);
   const r1 = v => Math.round(v * 10) / 10;
@@ -124,7 +140,14 @@
     (Array.isArray(s.shapes) ? s.shapes : []).slice(0, 3000).forEach(sh => {
       if (!sh || TYPES.indexOf(sh.type) < 0) return;
       const c = okColor(sh.color) ? sh.color : COLORS[0];
-      if (sh.type === 'pen' || sh.type === 'rub') {
+      if (sh.type === 'tri') {
+        const pts = Array.isArray(sh.points) ? sh.points.slice(0, 3) : [];
+        if (pts.length === 3 && pts.every(p => Array.isArray(p) && num(p[0], -W, 2 * W) && num(p[1], -H, 2 * H))) {
+          const o = { type: 'tri', color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, points: pts.map(p => [r1(p[0]), r1(p[1])]) };
+          if (TRI_KINDS.indexOf(sh.kind) > 0) o.kind = sh.kind;
+          out.push(dashed(o, sh));
+        }
+      } else if (sh.type === 'pen' || sh.type === 'rub') {
         const pts = (Array.isArray(sh.points) ? sh.points : []).slice(0, 6000)
           .filter(p => Array.isArray(p) && num(p[0], -W, 2 * W) && num(p[1], -H, 2 * H))
           .map(p => [r1(p[0]), r1(p[1])]);
@@ -134,7 +157,9 @@
       } else if (sh.type === 'text') {
         const text = typeof sh.text === 'string' ? sh.text.slice(0, 300) : '';
         if (text && num(sh.x, -W, 2 * W) && num(sh.y, -H, 2 * H)) {
-          out.push({ type: 'text', color: c, size: num(sh.size, 8, 80) ? sh.size : 18, x: r1(sh.x), y: r1(sh.y), text });
+          const o = { type: 'text', color: c, size: num(sh.size, 8, 80) ? sh.size : 18, x: r1(sh.x), y: r1(sh.y), text };
+          if (sh.tex === true) o.tex = true;
+          out.push(o);
         }
       } else if (['x1', 'y1', 'x2', 'y2'].every(k => num(sh[k], -2 * W, 3 * W))) {
         if (sh.type === 'comp' && PARTS.indexOf(sh.kind) < 0) return;
@@ -398,6 +423,12 @@
       case 'line':
         c.beginPath(); c.moveTo(sh.x1, sh.y1); c.lineTo(sh.x2, sh.y2); c.stroke();
         return;
+      case 'tri': {
+        const [a, b, d] = sh.points;
+        c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.lineTo(d[0], d[1]); c.closePath(); c.stroke();
+        if (sh.kind === 'right') rightMark(c, sh);
+        return;
+      }
       case 'arrow': {
         const [ex, ey] = shortened(sh.x1, sh.y1, sh.x2, sh.y2, sh.width);
         c.beginPath(); c.moveTo(sh.x1, sh.y1); c.lineTo(ex, ey); c.stroke();
@@ -445,9 +476,61 @@
         drawPart(c, sh);
         return;
       case 'text':
-        drawRich(c, sh);
+        if (sh.tex) drawTex(c, sh);
+        else drawRich(c, sh);
         return;
     }
+  }
+
+  /* ---------- LaTeX ---------- */
+
+  // The formula as a picture in the text's colour. Ready at once when it was typeset before.
+  function texEntry(sh) {
+    const key = sh.color + '|' + sh.text;
+    let e = texCache.get(key);
+    if (e) return e;
+    e = { state: 'wait' };
+    texCache.set(key, e);
+    if (texCache.size > 400) texCache.delete(texCache.keys().next().value);
+    const job = env && env.renderLatex ? env.renderLatex(sh.text) : Promise.reject(new Error('no MathJax'));
+    e.promise = job.then(r => new Promise((resolve, reject) => {
+      // MathJax draws in currentColor, which a picture cannot inherit: put the colour in.
+      const svg = decodeURIComponent(r.src.slice(r.src.indexOf(',') + 1)).replace(/currentColor/g, sh.color);
+      const img = new Image();
+      img.onload = () => { Object.assign(e, { state: 'ok', img, w: r.w, h: r.h, v: r.v || 0 }); resolve(e); };
+      img.onerror = reject;
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    })).catch(() => { e.state = 'bad'; return e; });
+    // A drawing on screen shows the formula as soon as it is ready.
+    e.promise.then(() => { if (dialog && dialog.open) scheduleRedraw(); });
+    return e;
+  }
+
+  // Where the formula's picture goes: the text's point is on the baseline, as for plain text.
+  function texBox(sh, e) {
+    const k = sh.size * MATH_SCALE;
+    const bottom = sh.y - e.v * k;
+    return { x: sh.x, y: bottom - e.h * k, w: e.w * k, h: e.h * k };
+  }
+
+  function drawTex(c, sh) {
+    const e = texEntry(sh);
+    if (e.state === 'ok') {
+      const b = texBox(sh, e);
+      c.drawImage(e.img, b.x, b.y, b.w, b.h);
+    } else if (e.state === 'bad') {
+      // MathJax could not be loaded (offline): the LaTeX as it was typed.
+      c.font = sh.size * 0.8 + 'px ui-monospace, Consolas, monospace';
+      c.textAlign = 'left';
+      c.textBaseline = 'alphabetic';
+      c.fillText(sh.text, sh.x, sh.y);
+    }
+  }
+
+  // Resolves when every formula in the drawing is ready, so the picture can be taken.
+  function prepare(spec) {
+    const list = (spec && spec.shapes ? spec.shapes : []).filter(sh => sh.type === 'text' && sh.tex);
+    return Promise.all(list.map(sh => texEntry(sh).promise));
   }
 
   /* ---------- text with subscripts and vectors ---------- */
@@ -552,6 +635,33 @@
     });
   }
 
+  // The small square in the corner of a right triangle (at the angle nearest 90°).
+  function rightMark(c, sh) {
+    const p = sh.points;
+    let best = null, bestCos = 1;
+    p.forEach((o, i) => {
+      const u = p[(i + 1) % 3], v = p[(i + 2) % 3];
+      const ux = u[0] - o[0], uy = u[1] - o[1], vx = v[0] - o[0], vy = v[1] - o[1];
+      const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+      if (!lu || !lv) return;
+      const cos = Math.abs((ux * vx + uy * vy) / (lu * lv));
+      if (cos < bestCos) { bestCos = cos; best = { o, ux: ux / lu, uy: uy / lu, vx: vx / lv, vy: vy / lv, short: Math.min(lu, lv) }; }
+    });
+    if (!best || bestCos > 0.03) return;
+    const k = Math.min(9 + sh.width * 1.5, best.short * 0.3);
+    const { o, ux, uy, vx, vy } = best;
+    c.save();
+    c.setLineDash([]);
+    c.lineWidth = Math.max(1, sh.width * 0.6);
+    c.lineJoin = 'miter';
+    c.beginPath();
+    c.moveTo(o[0] + ux * k, o[1] + uy * k);
+    c.lineTo(o[0] + (ux + vx) * k, o[1] + (uy + vy) * k);
+    c.lineTo(o[0] + vx * k, o[1] + vy * k);
+    c.stroke();
+    c.restore();
+  }
+
   function drawGrid(c, x0, y0, x1, y1) {
     c.strokeStyle = '#e3e6eb';
     c.lineWidth = 1;
@@ -640,6 +750,12 @@
       sh.points.forEach(p => { a = Math.min(a, p[0]); b = Math.min(b, p[1]); c = Math.max(c, p[0]); d = Math.max(d, p[1]); });
       return [a - pad, b - pad, c + pad, d + pad];
     }
+    if (sh.type === 'text' && sh.tex) {
+      const e = texEntry(sh);
+      if (e.state !== 'ok') return [sh.x, sh.y - sh.size, sh.x + Math.max(1, sh.text.length) * sh.size * 0.45, sh.y + sh.size * 0.3];
+      const b = texBox(sh, e);
+      return [b.x, b.y, b.x + b.w, b.y + b.h];
+    }
     if (sh.type === 'text') {
       const raised = /\^|vec/.test(sh.text) ? sh.size * 0.35 : 0;
       return [sh.x, sh.y - sh.size - raised, sh.x + textWidth(sh), sh.y + sh.size * 0.42];
@@ -667,6 +783,11 @@
   function hit(sh, x, y) {
     const tol = 7 + (sh.width || 0) / 2;
     switch (sh.type) {
+      case 'tri':
+        return sh.points.some((p, i) => {
+          const q = sh.points[(i + 1) % 3];
+          return distToSegment(x, y, p[0], p[1], q[0], q[1]) < tol;
+        });
       case 'pen':
         if (sh.points.length === 1) return Math.hypot(x - sh.points[0][0], y - sh.points[0][1]) < tol;
         for (let i = 1; i < sh.points.length; i++) {
@@ -772,20 +893,22 @@
   }
 
   function eraseAt(p) {
-    if (!inkNear(p)) return; // nothing to see there: an invisible stroke stays
-    for (let i = shapes.length - 1; i >= 0; i--) {
-      if (shapes[i].type !== 'rub' && hit(shapes[i], p.x, p.y)) { shapes.splice(i, 1); scheduleRedraw(); return; }
-    }
+    const sh = shapeAt(p); // only what can be seen there: a rubbed-out stroke stays
+    if (!sh) return;
+    shapes.splice(shapes.indexOf(sh), 1);
+    scheduleRedraw();
   }
 
   /* ---------- picking and moving ---------- */
 
-  // The topmost shape that can be seen under the point.
-  function shapeAt(p) {
+  // The topmost shape that can be seen under the point. Hovering only asks for the shape: reading the
+  // ink back from the canvas on every mouse move would make the pointer stutter.
+  function shapeAt(p, quick) {
     for (let i = shapes.length - 1; i >= 0; i--) {
       const sh = shapes[i];
       if (sh.type === 'rub' || !hit(sh, p.x, p.y)) continue;
-      if (sh.type === 'text' || inkNear(p)) return sh;
+      // The gaps of a dashed line belong to it too.
+      if (quick || sh.type === 'text' || sh.dash || inkNear(p)) return sh;
     }
     return null;
   }
@@ -876,7 +999,7 @@
       }
       return;
     }
-    canvas.style.cursor = e.pointerType !== 'touch' && shapeAt(p) ? 'move' : '';
+    canvas.style.cursor = e.pointerType !== 'touch' && shapeAt(p, true) ? 'move' : '';
   }
 
   function movePointerUp() {
@@ -895,10 +1018,111 @@
     delete canvas.dataset.dragging;
   }
 
+  /*
+   * A triangle: drag the first side (or click its two ends), then click the third corner, which follows
+   * the kind chosen: anywhere; at a right angle to the nearer end (right); on the perpendicular bisector
+   * (isosceles). An equilateral triangle is finished with its first side, on the left of the drag
+   * (above it when dragged from left to right). Shift: the side in steps of 15° (and a right angle).
+   */
+  function triPoint(p, shift) {
+    const s = snap(p);
+    const pts = current.points;
+    if (current.stage === 1) {
+      const sh = { type: 'line', x1: pts[0][0], y1: pts[0][1], x2: s.x, y2: s.y };
+      constrain(sh, shift);
+      return [sh.x2, sh.y2];
+    }
+    const [a, b] = pts;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const nx = -(b[1] - a[1]) / len, ny = (b[0] - a[0]) / len;
+    if (current.kind === 'iso') {
+      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+      const t = (s.x - mx) * nx + (s.y - my) * ny;
+      return [mx + nx * t, my + ny * t];
+    }
+    if (current.kind !== 'right' && !shift) return [s.x, s.y];
+    // Perpendicular to the first side, through whichever end is nearer.
+    const da = Math.hypot(s.x - a[0], s.y - a[1]), db = Math.hypot(s.x - b[0], s.y - b[1]);
+    const o = db <= da ? b : a;
+    const t = (s.x - o[0]) * nx + (s.y - o[1]) * ny;
+    return [o[0] + nx * t, o[1] + ny * t];
+  }
+
+  // The third corner of an equilateral triangle on the side a → b, on its left.
+  function equiApex(a, b) {
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    const h = Math.sqrt(3) / 2;
+    return [r1(mx + (b[1] - a[1]) * h), r1(my - (b[0] - a[0]) * h)];
+  }
+
+  function triMove(e) {
+    const q = triPoint(toLocal(e), e.shiftKey).map(r1);
+    if (current.stage === 1) {
+      current.points[1] = q;
+      current.points[2] = current.kind === 'equi' ? equiApex(current.points[0], q) : q.slice();
+    } else {
+      current.points[2] = q;
+      if (e.shiftKey && current.kind === 'free') current.shiftRight = true;
+      else if (current.kind === 'free') current.shiftRight = false;
+    }
+    scheduleRedraw();
+  }
+
+  function triDown(e) {
+    const q = triPoint(toLocal(e), e.shiftKey).map(r1);
+    if (current.stage === 1) {
+      current.points[1] = q;
+      if (current.kind === 'equi') {
+        current.points[2] = equiApex(current.points[0], q);
+        finishTri();
+      } else {
+        current.points[2] = q.slice();
+        current.stage = 2;
+        current.pressed = true;
+      }
+    } else {
+      current.points[2] = q;
+      if (current.kind === 'free' && e.shiftKey) current.shiftRight = true;
+      finishTri();
+    }
+    scheduleRedraw();
+  }
+
+  function triUp() {
+    const [a, b] = current.points;
+    const dragged = current.stage === 1 && Math.hypot(b[0] - a[0], b[1] - a[1]) >= 3;
+    current.pressed = false;
+    if (!dragged) return;
+    if (current.kind === 'equi') { finishTri(); scheduleRedraw(); return; } // done when the side is let go
+    current.stage = 2;
+  }
+
+  function finishTri() {
+    const sh = current;
+    current = null;
+    const [a, b, c] = sh.points;
+    const area = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2;
+    if (area < 4) return;
+    // A free triangle drawn with Shift has its right angle too, and shows it.
+    if (sh.kind === 'free') sh.kind = sh.shiftRight ? 'right' : undefined;
+    if (!sh.kind) delete sh.kind;
+    delete sh.stage;
+    delete sh.pressed;
+    delete sh.shiftRight;
+    pushUndo();
+    shapes.push(sh);
+  }
+
+  function cancelTri() {
+    if (current && current.type === 'tri') { current = null; scheduleRedraw(); return true; }
+    return false;
+  }
+
   function onPointerDown(e) {
     if (e.button !== 0) return;
     if (textAt) commitText();
     e.preventDefault();
+    if (current && current.type === 'tri') { triDown(e); return; }
     const p = toLocal(e);
     if (tool === 'text') {
       // A click on a text changes it; elsewhere a new text starts.
@@ -914,7 +1138,12 @@
       eraseAt(p);
       return;
     }
-    if (tool === 'pen') {
+    if (tool === 'tri') {
+      const s = snap(p);
+      const q = [r1(s.x), r1(s.y)];
+      current = { type: 'tri', color, width, points: [q, q.slice(), q.slice()], stage: 1, pressed: true, kind: triKind };
+      if (dash) current.dash = true;
+    } else if (tool === 'pen') {
       current = { type: 'pen', color, width, points: [[r1(p.x), r1(p.y)]] };
       if (dash) current.dash = true;
     } else if (tool === 'rub') {
@@ -930,9 +1159,11 @@
   }
 
   function onPointerMove(e) {
+    lastPoint = toLocal(e);
     if (tool === 'move') { movePointerMove(e); return; }
     if (erasing != null) { eraseAt(toLocal(e)); return; }
     if (tool === 'rub') { rubAt = toLocal(e); if (!current) scheduleRedraw(); }
+    if (current && current.type === 'tri') { triMove(e); return; }
     if (!current) {
       setHover(joins(tool) && e.pointerType !== 'touch' ? snapEnd(toLocal(e)) : null);
       return;
@@ -971,6 +1202,7 @@
       return;
     }
     if (!current) return;
+    if (current.type === 'tri') { triUp(); return; }
     const sh = current;
     current = null;
     hover = null;
@@ -988,68 +1220,287 @@
     scheduleRedraw();
   }
 
-  /* ---------- text ---------- */
+  /* ---------- text and formulas ---------- */
 
   function startText(p, old) {
     const size = old ? old.size : TEXT_SIZES[width] || 18;
     textAt = { x: r1(p.x), y: r1(p.y), size, color: old ? old.color : color };
     editing = old ? shapes.indexOf(old) : -1;
-    const rect = canvas.getBoundingClientRect();
-    const k = rect.width / W;
-    textInput.hidden = false;
-    textInput.value = old ? old.text : '';
-    textInput.style.left = (canvas.offsetLeft + p.x * k) + 'px';
-    textInput.style.top = (canvas.offsetTop + (p.y - size * 0.95) * k) + 'px';
-    textInput.style.fontSize = (size * k) + 'px';
-    textInput.style.color = textAt.color;
-    textInput.style.fontFamily = FONT;
-    placeTextBar();
-    setTimeout(() => textInput.focus(), 0);
+    if (old) texMode = !!old.tex;
+    showField(old ? old.text : '');
   }
 
-  // The buttons for a subscript, superscript and vector arrow, just above the text being typed.
+  // The plain text field, or the formula editor (the same as Ctrl+E in the document), holding value.
+  function showField(value) {
+    const k = canvas.getBoundingClientRect().width / W;
+    const left = canvas.offsetLeft + textAt.x * k;
+    textBar.querySelector('[data-tex]').setAttribute('aria-pressed', String(texMode));
+    textBar.querySelectorAll('[data-math-only]').forEach(b => { b.hidden = !texMode; });
+    if (texMode) {
+      textInput.hidden = true;
+      math.box.hidden = false;
+      math.box.style.left = left + 'px';
+      math.box.style.top = (canvas.offsetTop + (textAt.y - textAt.size * 1.3) * k) + 'px';
+      math.box.style.fontSize = Math.max(13, textAt.size * k * MATH_SCALE / 1.12) + 'px';
+      math.visual.style.color = textAt.color;
+      math.last = 'mq';
+      setMath(value);
+      settle(null);
+      focusMath();
+      if (!math.lossy) math.mq.moveToRightEnd();
+    } else {
+      math.box.hidden = true;
+      textInput.hidden = false;
+      textInput.value = value;
+      textInput.style.left = left + 'px';
+      textInput.style.top = (canvas.offsetTop + (textAt.y - textAt.size * 0.95) * k) + 'px';
+      textInput.style.fontSize = (textAt.size * k) + 'px';
+      textInput.style.fontFamily = FONT;
+      textInput.style.color = textAt.color;
+      textInput.focus();
+    }
+    placeTextBar();
+  }
+
+  // The buttons for subscripts, vectors … just above what is being typed.
   function placeTextBar() {
+    const anchor = texMode ? math.box : textInput;
     textBar.hidden = false;
-    const top = parseFloat(textInput.style.top) - textBar.offsetHeight - 6;
-    textBar.style.left = textInput.style.left;
-    textBar.style.top = Math.max(0, top) + 'px';
+    textBar.style.left = anchor.style.left;
+    textBar.style.top = Math.max(0, anchor.offsetTop - textBar.offsetHeight - 8) + 'px';
+  }
+
+  // Switches between plain text and a formula, keeping what was typed.
+  function toggleTex() {
+    if (!textAt) return;
+    const value = texMode ? mathValue() : textInput.value;
+    texMode = !texMode;
+    showField(value);
+  }
+
+  /* the formula editor: MathQuill above, its LaTeX below, as in the document */
+
+  function autosize(ta) {
+    ta.style.height = 'auto';
+    ta.style.height = (ta.scrollHeight + ta.offsetHeight - ta.clientHeight) + 'px';
+  }
+
+  const toMQ = latex => (env.toMathQuill ? env.toMathQuill(latex) : latex);
+
+  function setMath(latex) {
+    math.ta.value = latex;
+    math.syncing = true;
+    math.mq.latex(toMQ(latex));
+    math.syncing = false;
+    autosize(math.ta);
+    checkLossy();
+  }
+
+  function mathValue() {
+    const v = math.ta.value;
+    return window.ME_LATEX && window.ME_LATEX.trimLatex ? window.ME_LATEX.trimLatex(v) : v.trim();
+  }
+
+  // LaTeX the visual editor cannot show (\begin{…}, \text…) is shown typeset instead, and typed below.
+  function checkLossy() {
+    const src = math.ta.value;
+    const lossy = !!src.trim() && !!env.isLossy && env.isLossy(src, math.mq.latex());
+    math.lossy = lossy;
+    math.visual.hidden = lossy;
+    math.preview.hidden = !lossy;
+    math.note.hidden = !lossy;
+    if (!lossy || !textAt) return;
+    const sh = { type: 'text', tex: true, color: textAt.color, size: textAt.size, x: 0, y: 0, text: src.trim() };
+    const e = texEntry(sh);
+    const token = math.token = (math.token || 0) + 1;
+    const show = () => {
+      if (token !== math.token || e.state !== 'ok') return;
+      const k = canvas.getBoundingClientRect().width / W;
+      const b = texBox(sh, e);
+      let img = math.preview.querySelector('img');
+      if (!img) { img = document.createElement('img'); img.alt = ''; math.preview.appendChild(img); }
+      img.src = e.img.src;
+      img.style.width = b.w * k + 'px';
+      img.style.height = b.h * k + 'px';
+    };
+    if (e.state === 'wait') e.promise.then(show); else show();
+  }
+
+  // Typesets what is being typed after a short pause, so the formula is ready the moment it is finished.
+  let warmTimer = 0;
+  function warm() {
+    clearTimeout(warmTimer);
+    warmTimer = setTimeout(() => {
+      const text = mathValue();
+      if (textAt && texMode && text) texEntry({ type: 'text', tex: true, color: textAt.color, size: textAt.size, x: 0, y: 0, text });
+    }, 120);
+  }
+
+  // After a formula is finished the editor stays where it is until the canvas shows the typeset formula,
+  // then both change in the same frame: no blank moment in between.
+  let settleToken = 0;
+  function settle(sh) {
+    const token = ++settleToken;
+    math.box.classList.remove('settling');
+    if (!sh) return;
+    const e = texEntry(sh);
+    if (e.state !== 'wait') { math.box.hidden = true; return; }
+    math.box.hidden = false;
+    math.box.classList.add('settling');
+    e.promise.then(() => requestAnimationFrame(() => {
+      if (token !== settleToken) return;
+      math.box.classList.remove('settling');
+      math.box.hidden = true;
+    }));
+  }
+
+  function focusMath() {
+    if (math.lossy || math.last === 'ta') math.ta.focus();
+    else math.mq.focus();
+  }
+
+  // Inserts with the buttons: into the visual editor, or as LaTeX when the LaTeX box is being used.
+  function insertMath(cmd) {
+    if (math.lossy || math.last === 'ta') {
+      wrapText(math.ta, cmd === '\\frac' ? '\\frac' : cmd, cmd === '\\frac' ? '{}' : '');
+      setMath(math.ta.value);
+      math.ta.focus();
+      return;
+    }
+    math.mq.cmd(cmd);
+    math.mq.focus();
+  }
+
+  function buildMath() {
+    const box = document.createElement('div');
+    box.className = 'math-editor draw-math';
+    box.hidden = true;
+    box.innerHTML =
+      '<span class="me-visual"></span>' +
+      '<span class="me-preview" hidden></span>' +
+      '<span class="me-note" hidden></span>' +
+      '<textarea class="me-latex" rows="1" aria-label="LaTeX" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>' +
+      '<span class="me-tag" aria-hidden="true">LaTeX</span>';
+    const m = {
+      box,
+      visual: box.querySelector('.me-visual'),
+      preview: box.querySelector('.me-preview'),
+      note: box.querySelector('.me-note'),
+      ta: box.querySelector('.me-latex'),
+      syncing: false,
+      lossy: false,
+      last: 'mq'
+    };
+    m.note.textContent = env.t('lossy');
+    m.ta.placeholder = env.t('latexPlaceholder');
+    // The same options as the document's formula editor (MathQuill's defaults, as digabi).
+    m.mq = env.MQ.MathField(m.visual, {
+      handlers: {
+        edit: () => {
+          if (m.syncing) return;
+          m.ta.value = m.mq.latex().replace(/ /g, '\\ ');
+          autosize(m.ta);
+          warm();
+        }
+      }
+    });
+    m.ta.addEventListener('input', () => {
+      m.syncing = true;
+      m.mq.latex(toMQ(m.ta.value));
+      m.syncing = false;
+      autosize(m.ta);
+      checkLossy();
+      warm();
+    });
+    m.ta.addEventListener('focus', () => { m.last = 'ta'; });
+    m.visual.addEventListener('focusin', () => { m.last = 'mq'; });
+    m.preview.addEventListener('mousedown', e => { e.preventDefault(); m.ta.focus(); });
+    box.addEventListener('keydown', e => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      const done = () => { e.preventDefault(); e.stopPropagation(); commitText(); };
+      // As Ctrl+E in the document: Esc, Tab and Ctrl+E finish the formula and keep it.
+      if (key === 'Escape' || (key === 'Tab' && !mod) || (mod && key === 'e')) { done(); return; }
+      if (key === 'Enter' && !e.shiftKey && !mod && !e.isComposing) {
+        // Enter first finishes a half-typed \command in the visual editor.
+        if (!e.target.closest('.me-latex') && m.visual.querySelector('.mq-latex-command-input')) return;
+        done();
+      }
+    }, true);
+    box.addEventListener('focusout', finishWhenLeft);
+    return m;
   }
 
   // Wraps the selected letters (or puts an empty place at the caret) in _{…}, ^{…} or \vec{…}.
-  function wrapText(before) {
-    const a = textInput.selectionStart, b = textInput.selectionEnd, v = textInput.value;
+  function wrapText(field, before, after) {
+    const a = field.selectionStart, b = field.selectionEnd, v = field.value;
     const inner = v.slice(a, b);
-    textInput.value = v.slice(0, a) + before + '{' + inner + '}' + v.slice(b);
-    const caret = a + before.length + 1 + inner.length + (inner ? 1 : 0);
-    textInput.focus();
-    textInput.setSelectionRange(caret, caret);
+    field.value = v.slice(0, a) + before + '{' + inner + '}' + (after || '') + v.slice(b);
+    const caret = a + before.length + 1 + inner.length + (inner ? 1 + (after || '').length : 0);
+    field.focus();
+    field.setSelectionRange(caret, caret);
+  }
+
+  // The text is finished when the focus leaves it, not when it moves between the text, the formula and their buttons.
+  function finishWhenLeft() {
+    setTimeout(() => {
+      const a = document.activeElement;
+      if (!textAt || a === textInput || math.box.contains(a) || textBar.contains(a)) return;
+      commitText();
+    }, 0);
   }
 
   function commitText() {
     if (!textAt) return;
-    const text = textInput.value.trim();
+    const text = texMode ? mathValue() : textInput.value.trim();
     const at = textAt;
     const old = editing >= 0 ? shapes[editing] : null;
-    textAt = null;
-    editing = -1;
-    textInput.hidden = true;
-    textBar.hidden = true;
-    if (old && old.text === text && old.color === at.color) return;
+    const wasTex = texMode && !math.box.hidden;
+    if (wasTex && document.activeElement && math.box.contains(document.activeElement)) document.activeElement.blur();
+    hideFields(wasTex);
+    if (old && old.text === text && old.color === at.color && !!old.tex === texMode) { if (wasTex) settle(old); return; }
+    let sh = null;
     if (text || old) {
       pushUndo();
-      const sh = { type: 'text', color: at.color, size: at.size, x: at.x, y: at.y, text: text.slice(0, 300) };
+      sh = { type: 'text', color: at.color, size: at.size, x: at.x, y: at.y, text: text.slice(0, 300) };
+      if (texMode) sh.tex = true;
       if (old && text) shapes[shapes.indexOf(old)] = sh;
       else if (old) shapes.splice(shapes.indexOf(old), 1);
       else shapes.push(sh);
       scheduleRedraw();
     }
+    if (wasTex) {
+      if (sh && text && sh.tex) settle(sh);
+      else settle(null), math.box.hidden = true;
+    }
   }
 
-  function cancelText() {
+  function hideFields(keepFormula) {
     textAt = null;
     editing = -1;
     textInput.hidden = true;
     if (textBar) textBar.hidden = true;
+    if (math && !keepFormula) { settle(null); math.box.hidden = true; }
+  }
+
+  function cancelText() {
+    hideFields();
+  }
+
+  // Ctrl+E in the drawing: a formula where the pointer was, or in the middle.
+  function formulaShortcut() {
+    if (textAt) { if (!texMode) toggleTex(); return; }
+    if (tool !== 'text') {
+      tool = 'text';
+      selected = [];
+      hover = null;
+      rubAt = null;
+      updateButtons();
+      scheduleRedraw();
+    }
+    texMode = true;
+    const p = lastPoint || { x: W / 2 - 60, y: H / 2 };
+    startText(snap({ x: Math.min(Math.max(p.x, 8), W - 120), y: Math.min(Math.max(p.y, 40), H - 20) }));
   }
 
   /* ---------- toolbar ---------- */
@@ -1077,10 +1528,11 @@
     toolsEl.innerHTML = '';
     const tools = group();
     tools.setAttribute('role', 'radiogroup');
-    [['move', 'drawMove'], ['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'],
+    [['move', 'drawMove'], ['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'], ['tri', 'drawTri'],
       ['axes', 'drawAxes'], ['comp', 'drawCircuit'], ['text', 'drawText'], ['rub', 'drawRub'], ['eraser', 'drawEraser']].forEach(([name, key]) => {
       const b = iconButton(name, t(key), () => {
         if (textAt) commitText();
+        cancelTri();
         tool = name;
         hover = null;
         rubAt = null;
@@ -1190,6 +1642,7 @@
     c.dataset.action = 'clear';
     actions.append(u, r, c);
     buildParts();
+    buildTriKinds();
   }
 
   // The row of circuit parts under the toolbar; each button shows the symbol exactly as it is drawn.
@@ -1234,6 +1687,33 @@
     partsEl.append(list, hint);
   }
 
+  // The kinds of triangle, under the toolbar while the triangle tool is in use.
+  function buildTriKinds() {
+    const t = env.t;
+    const names = t('drawTriKinds');
+    triEl.innerHTML = '';
+    const list = document.createElement('div');
+    list.className = 'draw-group';
+    list.setAttribute('role', 'radiogroup');
+    list.setAttribute('aria-label', t('drawTri'));
+    const icons = { free: 'triFree', right: 'triRight', iso: 'triIso', equi: 'triEqui' };
+    TRI_KINDS.forEach((kind, idx) => {
+      const label = (Array.isArray(names) && names[idx]) || kind;
+      const b = iconButton(icons[kind], label, () => {
+        cancelTri();
+        triKind = kind;
+        updateButtons();
+      }, 'tri-kind');
+      b.dataset.triKind = kind;
+      b.setAttribute('role', 'radio');
+      const name = document.createElement('span');
+      name.textContent = label.split(/[：:(（]/)[0].trim();
+      b.appendChild(name);
+      list.appendChild(b);
+    });
+    triEl.appendChild(list);
+  }
+
   function updateButtons() {
     toolsEl.querySelectorAll('[data-tool]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.tool === tool)));
     toolsEl.querySelectorAll('[data-color]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.color === color)));
@@ -1249,6 +1729,8 @@
     if (u) u.disabled = !undoStack.length;
     if (r) r.disabled = !redoStack.length;
     partsEl.hidden = tool !== 'comp';
+    triEl.hidden = tool !== 'tri';
+    triEl.querySelectorAll('[data-tri-kind]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.triKind === triKind)));
     partsEl.querySelectorAll('[data-part]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.part === part)));
     canvas.dataset.tool = tool;
   }
@@ -1303,7 +1785,7 @@
   /* ---------- dialog ---------- */
 
   function isDirty() {
-    return snapshot() !== startJson || (textAt && textInput.value.trim());
+    return snapshot() !== startJson || (textAt && (texMode ? math.ta.value.trim() : textInput.value.trim()));
   }
 
   function init(environment) {
@@ -1317,6 +1799,10 @@
     partsEl.className = 'draw-parts';
     partsEl.hidden = true;
     toolsEl.insertAdjacentElement('afterend', partsEl);
+    triEl = document.createElement('div');
+    triEl.className = 'draw-tri-kinds';
+    triEl.hidden = true;
+    partsEl.insertAdjacentElement('afterend', triEl);
     canvas.width = W * SCALE;
     canvas.height = H * SCALE;
     ctx = canvas.getContext('2d');
@@ -1335,32 +1821,45 @@
     textBar = document.createElement('div');
     textBar.className = 'draw-text-bar';
     textBar.hidden = true;
-    [['_', 'drawSub', 'x<sub>1</sub>'], ['^', 'drawSup', 'x<sup>2</sup>'], ['\\vec', 'drawVec', '<span class="vec">F</span>']].forEach(([mark, key, label]) => {
+    const barButton = (label, key, onClick, mathOnly) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'draw-btn';
       b.innerHTML = label;
       b.title = env.t(key);
       b.setAttribute('aria-label', b.title);
+      if (mathOnly) b.dataset.mathOnly = '1';
       // Pressing must not take the focus from the text, or the text would be finished.
       b.addEventListener('pointerdown', e => e.preventDefault());
       b.addEventListener('mousedown', e => e.preventDefault());
-      b.addEventListener('click', () => wrapText(mark));
+      b.addEventListener('click', onClick);
       textBar.appendChild(b);
-    });
+      return b;
+    };
+    // Only what the keyboard does not give: _ ^ and / already make subscripts, powers and fractions.
+    barButton('<span class="vec">F</span>', 'drawVec', () => insertMath('\\vec'), true);
+    barButton('<span class="sqrt">√<span>x</span></span>', 'drawSqrt', () => insertMath('\\sqrt'), true);
+    const texBtn = barButton('<span class="tex-label">Σ</span>', 'drawTex', toggleTex);
+    texBtn.classList.add('tex-toggle');
+    texBtn.dataset.tex = '1';
+    math = buildMath();
     textInput.insertAdjacentElement('afterend', textBar);
+    textBar.insertAdjacentElement('afterend', math.box);
 
     textInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); commitText(); }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelText(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') { e.preventDefault(); e.stopPropagation(); toggleTex(); }
     });
-    textInput.addEventListener('blur', () => setTimeout(() => { if (textAt && document.activeElement !== textInput) commitText(); }, 0));
+    textInput.addEventListener('blur', finishWhenLeft);
 
     dialog.addEventListener('keydown', e => {
       if (e.target === textInput || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-      if (mod && !e.shiftKey && key === 'z') { e.preventDefault(); undo(); }
+      if (key === 'Escape' && current && current.type === 'tri') { e.preventDefault(); e.stopPropagation(); cancelTri(); }
+      else if (mod && key === 'e') { e.preventDefault(); formulaShortcut(); }
+      else if (mod && !e.shiftKey && key === 'z') { e.preventDefault(); undo(); }
       else if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { e.preventDefault(); redo(); }
       else if (selected.length && (key === 'Delete' || key === 'Backspace')) { e.preventDefault(); deleteSelected(); }
       else if (selected.length && key === 'Escape') { e.preventDefault(); e.stopPropagation(); select([]); }
@@ -1375,9 +1874,10 @@
     // Ask before throwing away a changed drawing (Esc, the close button, Cancel).
     dialog.beforeClose = () => !isDirty() || window.confirm(env.t('drawDiscard'));
 
-    insertBtn.addEventListener('click', () => {
+    insertBtn.addEventListener('click', async () => {
       if (textAt) commitText();
       const spec = { v: 1, grid, shapes };
+      await prepare(spec);
       const res = renderSpec(spec, SCALE);
       if (!res) { env.toast(env.t('drawEmpty'), true); return; }
       startJson = snapshot();
@@ -1411,5 +1911,5 @@
     dialog.showModal();
   }
 
-  window.ME_DRAW = { init, open, render: renderSpec, normalize };
+  window.ME_DRAW = { init, open, render: renderSpec, prepare, normalize };
 })();

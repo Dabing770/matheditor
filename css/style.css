@@ -1300,6 +1300,10 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 .draw-btn.width span { width: 18px; border-radius: 4px; background: currentColor; }
 .draw-parts { margin: -2px 0 10px; }
 .draw-parts[hidden] { display: none; }
+.draw-tri-kinds { margin: -2px 0 10px; }
+.draw-tri-kinds[hidden] { display: none; }
+.draw-tri-kinds .draw-group { width: fit-content; }
+.draw-btn.tri-kind { display: inline-flex; align-items: center; width: auto; gap: 6px; padding: 0 11px 0 8px; font-size: 13px; white-space: nowrap; }
 .draw-part-list { flex-wrap: wrap; width: fit-content; max-width: 100%; }
 .draw-btn.part { width: 52px; }
 .draw-btn.part canvas { width: 44px; height: 26px; }
@@ -1346,8 +1350,27 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   box-shadow: 0 0 0 1px var(--separator), 0 4px 14px rgba(0, 0, 0, .14);
 }
 .draw-text-bar[hidden] { display: none; }
+.draw-text-bar .draw-btn[hidden] { display: none; }
+.draw-text-bar .tex-label { font: 600 17px "Times New Roman", serif; font-style: normal; }
+.draw-text-bar .sqrt { font-style: normal; font-size: 15px; }
+.draw-text-bar .sqrt span { font-style: italic; border-top: 1.2px solid currentColor; }
+/* The formula being typed on the drawing: the document's formula editor, smaller, at the click. */
+.math-editor.draw-math {
+  position: absolute;
+  z-index: 1;
+  min-width: 9em;
+  max-width: 70%;
+  margin: 0;
+  transform: translateX(-12px);
+}
+.math-editor.draw-math[hidden] { display: none; }
+/* Finished: stays in place until the typeset formula is on the canvas, then both swap in one frame. */
+.math-editor.draw-math.settling { pointer-events: none; }
+.math-editor.draw-math.settling .mq-cursor { visibility: hidden; }
+.math-editor.draw-math .me-visual.mq-editable-field { font-size: 1em; }
+.math-editor.draw-math .me-latex { font-size: 13px; }
+.math-editor.draw-math .me-preview img { display: block; max-width: none; }
 .draw-text-bar .draw-btn { font: italic 16px "Times New Roman", var(--font-math, serif); color: var(--label); }
-.draw-text-bar sub, .draw-text-bar sup { font-size: 11px; font-style: normal; }
 .draw-text-bar .vec { position: relative; display: inline-block; padding-top: 4px; }
 .draw-text-bar .vec::before {
   content: "";
