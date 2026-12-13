@@ -39,15 +39,23 @@
     return l ? '$' + l + '$' : '';
   }
 
+  // A page break: Obsidian and most Markdown-to-PDF tools start a new page here; viewers show nothing.
+  const PAGE_BREAK = '<div style="page-break-after: always;"></div>';
+  // Ends a list, so the text line after it does not join the last item. Viewers show nothing.
+  const LIST_END = '<!-- -->';
+
   /*
    * opts: { title, lines, imageName(tok) → path or null }
    * Pictures with a path become ![](path); other pictures are left out.
+   * The name is the # heading at the top, so the document's own headings start at ##.
    */
   function toMarkdown(opts) {
     const out = [];
     const title = String(opts.title || '').trim();
     if (title) out.push('# ' + escapeInline(title), '');
-    opts.lines.forEach(line => {
+    const nums = window.ME_LATEX.listNumbers(opts.lines);
+    let inList = false;
+    opts.lines.forEach((line, n) => {
       let md = '';
       line.forEach((tok, idx) => {
         if (tok.type === 'text') {
@@ -61,7 +69,18 @@
           if (path) md += (md && !/\s$/.test(md) ? ' ' : '') + '![](' + path + ')';
         }
       });
-      out.push(md.replace(/\s+$/, ''));
+      md = md.replace(/\s+$/, '');
+      if (line.list) {
+        const marker = line.list === 'ol' ? nums[n] + '. ' : '- ';
+        out.push('    '.repeat(Math.max(0, line.depth | 0)) + marker + md);
+        inList = true;
+        return;
+      }
+      if (line.pb) { out.push(PAGE_BREAK); inList = false; return; }
+      if (line.h) { out.push('#'.repeat(Math.min(3, line.h) + 1) + ' ' + md); inList = false; return; }
+      if (inList && md) out.push(LIST_END);
+      inList = false;
+      out.push(md);
     });
     while (out.length && !out[out.length - 1]) out.pop();
     return out.join('\n') + '\n';
@@ -171,11 +190,20 @@
     let title = '';
     let fence = null;
     let first = true;
+    let indents = []; // indentation of the open list levels
     for (let n = 0; n < raw.length; n++) {
       let line = raw[n];
       if (fence) {
         if (line.trim().startsWith(fence)) { fence = null; continue; }
         lines.push(line ? [{ type: 'text', text: line }] : []);
+        continue;
+      }
+      if (/^\s*<!--\s*-->\s*$/.test(line)) { indents = []; continue; }
+      if (/^\s*<div\b[^>]*page-break-(?:after|before)\s*:\s*always[^>]*>\s*<\/div>\s*$/i.test(line) ||
+          /^\s*\\(?:newpage|pagebreak|clearpage)\s*$/.test(line)) {
+        lines.push(Object.assign([], { pb: true }));
+        indents = [];
+        first = false;
         continue;
       }
       const f = /^\s*(```|~~~)/.exec(line);
@@ -197,27 +225,48 @@
       if (co) { line = co[2] || co[1]; callout = true; }
       if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { lines.push([]); continue; } // horizontal rule
       if (/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) && line.indexOf('|') >= 0) continue; // table rule
-      const h = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      const h = /^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$/.exec(line);
       if (h && first && h[1].length === 1 && !title) {
-        title = parseInline(h[2], imageLabel).map(tok => tok.type === 'math' ? '$' + tok.latex + '$' : tok.text || '').join('').trim();
+        title = parseInline(h[2] || '', imageLabel).map(tok => tok.type === 'math' ? '$' + tok.latex + '$' : tok.text || '').join('').trim();
+        first = false;
+        continue;
+      }
+      const item = !h && !callout && /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/.exec(line);
+      const clean = toks => toks.filter(tok => tok.type !== 'text' || tok.text);
+      if (h) {
+        // Heading levels are fitted later: the file's highest one becomes Heading 1.
+        lines.push(Object.assign(clean(parseInline(h[2] || '', imageLabel)), { hraw: h[1].length }));
+        indents = [];
+        first = false;
+        continue;
+      }
+      if (item) {
+        const width = item[1].replace(/\t/g, '    ').length;
+        while (indents.length && width < indents[indents.length - 1]) indents.pop();
+        if (!indents.length || width > indents[indents.length - 1]) indents.push(width);
+        const content = item[3].replace(/^\[( |x|X)\]\s+/, (m0, x) => (x === ' ' ? '☐ ' : '☑ ')).replace(/\s{2,}$/, '');
+        lines.push(Object.assign(clean(parseInline(content, imageLabel)), {
+          list: /\d/.test(item[2]) ? 'ol' : 'ul',
+          depth: Math.min(8, indents.length - 1)
+        }));
         first = false;
         continue;
       }
       let toks;
-      if (h || callout) {
-        toks = parseInline(h ? h[2] : line, imageLabel);
+      if (callout) {
+        toks = parseInline(line, imageLabel);
         toks.forEach(tok => { if (tok.type === 'text') tok.b = true; });
       } else {
-        line = line.replace(/^(\s*)[-*+]\s+\[( |x|X)\]\s+/, (m0, sp, x) => sp + (x === ' ' ? '☐ ' : '☑ '))
-          .replace(/^(\s*)[-*+]\s+/, '$1• ')
-          .replace(/\s{2,}$/, '');
-        toks = parseInline(line, imageLabel);
+        toks = parseInline(line.replace(/\s{2,}$/, ''), imageLabel);
       }
-      if (line.trim()) first = false;
-      lines.push(toks.filter(tok => tok.type !== 'text' || tok.text));
+      if (line.trim()) { first = false; indents = []; }
+      lines.push(clean(toks));
     }
-    while (lines.length && !lines[0].length) lines.shift();
-    while (lines.length && !lines[lines.length - 1].length) lines.pop();
+    const top = Math.min(...lines.filter(l => l.hraw).map(l => l.hraw), 9);
+    lines.forEach(l => { if (l.hraw) { l.h = Math.max(1, Math.min(3, l.hraw - top + 1)); delete l.hraw; } });
+    const empty = l => !l.length && !window.ME_LATEX.hasMeta(l);
+    while (lines.length && empty(lines[0])) lines.shift();
+    while (lines.length && empty(lines[lines.length - 1])) lines.pop();
     return { title, lines };
   }
 

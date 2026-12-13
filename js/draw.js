@@ -5,6 +5,8 @@
  *   { type: 'line' | 'arrow' | 'rect' | 'ellipse' | 'axes', color, width, x1, y1, x2, y2 }
  *   { type: 'text', color, size, x, y, text }
  *   { type: 'comp', kind, color, width, x1, y1, x2, y2 }   a circuit part drawn between two wire ends
+ *   { type: 'rub', width, points: [[x, y], …] }   the pixel eraser: rubs out the ink drawn before it
+ * The ink is drawn on a layer of its own, so the eraser takes away ink but not the grid or the paper.
  */
 (function () {
   'use strict';
@@ -17,7 +19,9 @@
   const CUSTOM_KEY = 'matheditor.drawColor';
   const WIDTHS = [2, 3.5, 6];
   const TEXT_SIZES = { 2: 18, 3.5: 24, 6: 32 };
-  const TYPES = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'axes', 'text', 'comp'];
+  const TYPES = ['pen', 'line', 'arrow', 'rect', 'ellipse', 'axes', 'text', 'comp', 'rub'];
+  // How wide the pixel eraser rubs for each line width.
+  const RUB_WIDTHS = { 2: 12, 3.5: 24, 6: 44 };
   // Circuit parts, in the order of the Finnish school symbol table.
   const PARTS = ['wire', 'battery', 'dcvar', 'resistor', 'rheostat', 'lamp', 'ammeter', 'voltmeter', 'ac', 'ground',
     'capacitor', 'varcap', 'coil', 'coilcore', 'transformer', 'switch', 'diode', 'led', 'dot'];
@@ -38,7 +42,8 @@
     ellipse: '<ellipse cx="10" cy="10" rx="7" ry="5"/>',
     axes: '<path d="M4.5 16V3.5M4.5 15.5H17M3 5l1.5-1.5L6 5M15.5 14l1.5 1.5-1.5 1.5"/>',
     text: '<path d="M4.5 5.5V4h11v1.5M10 4v12M7.5 16h5"/>',
-    eraser: '<path d="M8.5 16.25h7.5"/><path d="M3.9 11.6l7.2-7.2a1.5 1.5 0 0 1 2.1 0l2.4 2.4a1.5 1.5 0 0 1 0 2.1L9.4 15.1H7.4z"/><path d="M7 8.5l4.5 4.5"/>',
+    rub: '<path d="M8.5 16.25h7.5"/><path d="M3.9 11.6l7.2-7.2a1.5 1.5 0 0 1 2.1 0l2.4 2.4a1.5 1.5 0 0 1 0 2.1L9.4 15.1H7.4z"/><path d="M7 8.5l4.5 4.5"/>',
+    eraser: '<path d="M4 4.5h7.5v7.5H4z"/><path d="M12.5 12.5l4 4M16.5 12.5l-4 4"/>',
     comp: '<path d="M2 10h3.5M14.5 10H18"/><path d="M5.5 7h9v6h-9z"/>',
     grid: '<path d="M3.5 3.5h13v13h-13zM3.5 7.8h13M3.5 12.2h13M7.8 3.5v13M12.2 3.5v13"/>',
     undo: '<path d="M7.5 5L4 8.5 7.5 12"/><path d="M4.5 8.5H12a4 4 0 0 1 0 8H9"/>',
@@ -54,6 +59,7 @@
   let tool = 'pen';
   let part = 'resistor';
   let hover = null;     // a wire end under the pointer, shown with a ring
+  let rubAt = null;     // where the pixel eraser is, shown as a circle of its size
   let color = COLORS[0];
   let customColor = readCustomColor();
   let width = WIDTHS[0];
@@ -65,6 +71,7 @@
   let startJson = '';
   let textAt = null;
   let frame = 0;
+  let ink = null;       // the layer the shapes are drawn on
 
   const $ = id => document.getElementById(id);
   const r1 = v => Math.round(v * 10) / 10;
@@ -94,11 +101,13 @@
     (Array.isArray(s.shapes) ? s.shapes : []).slice(0, 3000).forEach(sh => {
       if (!sh || TYPES.indexOf(sh.type) < 0) return;
       const c = okColor(sh.color) ? sh.color : COLORS[0];
-      if (sh.type === 'pen') {
+      if (sh.type === 'pen' || sh.type === 'rub') {
         const pts = (Array.isArray(sh.points) ? sh.points : []).slice(0, 6000)
           .filter(p => Array.isArray(p) && num(p[0], -W, 2 * W) && num(p[1], -H, 2 * H))
           .map(p => [r1(p[0]), r1(p[1])]);
-        if (pts.length) out.push({ type: 'pen', color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, points: pts });
+        if (!pts.length) return;
+        if (sh.type === 'rub') out.push({ type: 'rub', width: num(sh.width, 2, 120) ? sh.width : 24, points: pts });
+        else out.push({ type: 'pen', color: c, width: num(sh.width, 0.5, 20) ? sh.width : 2, points: pts });
       } else if (sh.type === 'text') {
         const text = typeof sh.text === 'string' ? sh.text.slice(0, 300) : '';
         if (text && num(sh.x, -W, 2 * W) && num(sh.y, -H, 2 * H)) {
@@ -323,6 +332,14 @@
   }
 
   function drawShape(c, sh) {
+    if (sh.type === 'rub') {
+      // Takes away what is already on the layer, whatever its colour.
+      c.save();
+      c.globalCompositeOperation = 'destination-out';
+      drawShape(c, { type: 'pen', color: '#000000', width: sh.width, points: sh.points });
+      c.restore();
+      return;
+    }
     c.strokeStyle = sh.color;
     c.fillStyle = sh.color;
     c.lineWidth = sh.width || 2;
@@ -413,14 +430,36 @@
     c.stroke();
   }
 
+  // Paper and grid, then the ink on a layer of its own on top: the eraser only reaches the ink.
+  function paint(c, list, x0, y0, w, h, scale, withGrid, layer) {
+    const lay = layer || document.createElement('canvas');
+    if (lay.width !== c.canvas.width) lay.width = c.canvas.width;
+    if (lay.height !== c.canvas.height) lay.height = c.canvas.height;
+    const l = lay.getContext('2d');
+    l.setTransform(1, 0, 0, 1, 0, 0);
+    l.clearRect(0, 0, lay.width, lay.height);
+    l.setTransform(scale, 0, 0, scale, -x0 * scale, -y0 * scale);
+    list.forEach(sh => drawShape(l, sh));
+    c.setTransform(scale, 0, 0, scale, -x0 * scale, -y0 * scale);
+    c.fillStyle = '#ffffff';
+    c.fillRect(x0, y0, w, h);
+    if (withGrid) drawGrid(c, x0, y0, x0 + w, y0 + h);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.drawImage(lay, 0, 0);
+  }
+
   function redraw() {
     frame = 0;
+    if (!ink) ink = document.createElement('canvas');
+    paint(ctx, current ? shapes.concat([current]) : shapes, 0, 0, W, H, SCALE, grid, ink);
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, W, H);
-    if (grid) drawGrid(ctx, 0, 0, W, H);
-    shapes.forEach(sh => drawShape(ctx, sh));
-    if (current) drawShape(ctx, current);
+    if (rubAt) {
+      ctx.strokeStyle = 'rgba(20, 24, 31, .55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(rubAt.x, rubAt.y, RUB_WIDTHS[width] / 2, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     if (hover) {
       ctx.strokeStyle = 'rgba(36, 87, 197, .75)';
       ctx.lineWidth = 1.5;
@@ -569,9 +608,20 @@
     }
   }
 
+  // Whether any ink can be seen near a point (the pixel eraser may have rubbed a stroke away there).
+  function inkNear(p) {
+    if (!ink) return true;
+    const r = 6 * SCALE;
+    const x = Math.round(p.x * SCALE) - r, y = Math.round(p.y * SCALE) - r;
+    const data = ink.getContext('2d').getImageData(Math.max(0, x), Math.max(0, y), 2 * r, 2 * r).data;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 24) return true;
+    return false;
+  }
+
   function eraseAt(p) {
+    if (!inkNear(p)) return; // nothing to see there: an invisible stroke stays
     for (let i = shapes.length - 1; i >= 0; i--) {
-      if (hit(shapes[i], p.x, p.y)) { shapes.splice(i, 1); scheduleRedraw(); return; }
+      if (shapes[i].type !== 'rub' && hit(shapes[i], p.x, p.y)) { shapes.splice(i, 1); scheduleRedraw(); return; }
     }
   }
 
@@ -589,6 +639,9 @@
     }
     if (tool === 'pen') {
       current = { type: 'pen', color, width, points: [[r1(p.x), r1(p.y)]] };
+    } else if (tool === 'rub') {
+      current = { type: 'rub', width: RUB_WIDTHS[width], points: [[r1(p.x), r1(p.y)]] };
+      rubAt = p;
     } else {
       const s = joins(tool) ? snapEnd(p) : snap(p);
       current = { type: tool, color, width, x1: r1(s.x), y1: r1(s.y), x2: r1(s.x), y2: r1(s.y) };
@@ -599,12 +652,13 @@
 
   function onPointerMove(e) {
     if (erasing != null) { eraseAt(toLocal(e)); return; }
+    if (tool === 'rub') { rubAt = toLocal(e); if (!current) scheduleRedraw(); }
     if (!current) {
       setHover(joins(tool) && e.pointerType !== 'touch' ? snapEnd(toLocal(e)) : null);
       return;
     }
     const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-    if (current.type === 'pen') {
+    if (current.type === 'pen' || current.type === 'rub') {
       (events.length ? events : [e]).forEach(ev => {
         const p = toLocal(ev);
         const last = current.points[current.points.length - 1];
@@ -645,7 +699,7 @@
       else if (sh.kind === 'ground') sh.y2 = sh.y1 + 36;
       else sh.x2 = sh.x1 + PART_CLICK;
     }
-    const tiny = sh.type !== 'pen' && sh.type !== 'comp' && Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) < 3;
+    const tiny = sh.type !== 'pen' && sh.type !== 'rub' && sh.type !== 'comp' && Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) < 3;
     if (!tiny) {
       pushUndo();
       shapes.push(sh);
@@ -714,8 +768,8 @@
     const tools = group();
     tools.setAttribute('role', 'radiogroup');
     [['pen', 'drawPen'], ['line', 'drawLine'], ['arrow', 'drawArrow'], ['rect', 'drawRect'], ['ellipse', 'drawEllipse'],
-      ['axes', 'drawAxes'], ['comp', 'drawCircuit'], ['text', 'drawText'], ['eraser', 'drawEraser']].forEach(([name, key]) => {
-      const b = iconButton(name, t(key), () => { if (textAt) commitText(); tool = name; hover = null; updateButtons(); scheduleRedraw(); }, 'tool');
+      ['axes', 'drawAxes'], ['comp', 'drawCircuit'], ['text', 'drawText'], ['rub', 'drawRub'], ['eraser', 'drawEraser']].forEach(([name, key]) => {
+      const b = iconButton(name, t(key), () => { if (textAt) commitText(); tool = name; hover = null; rubAt = null; updateButtons(); scheduleRedraw(); }, 'tool');
       b.dataset.tool = name;
       b.setAttribute('role', 'radio');
       tools.appendChild(b);
@@ -888,7 +942,10 @@
     if (!spec.shapes.length) return null;
     if (!ctx) ctx = document.createElement('canvas').getContext('2d'); // for text measuring
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    spec.shapes.forEach(sh => {
+    // The eraser does not make the picture bigger.
+    const drawn = spec.shapes.filter(sh => sh.type !== 'rub');
+    if (!drawn.length) return null;
+    drawn.forEach(sh => {
       const b = bounds(sh);
       x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]);
     });
@@ -900,11 +957,7 @@
     out.width = Math.round(w * scale);
     out.height = Math.round(h * scale);
     const c = out.getContext('2d');
-    c.setTransform(scale, 0, 0, scale, -x0 * scale, -y0 * scale);
-    c.fillStyle = '#ffffff';
-    c.fillRect(x0, y0, w, h);
-    if (spec.grid) drawGrid(c, x0, y0, x0 + w, y0 + h);
-    spec.shapes.forEach(sh => drawShape(c, sh));
+    paint(c, spec.shapes, x0, y0, w, h, scale, spec.grid);
     // Same size on the page as on the board (the board is shown about 640 px wide).
     return { canvas: out, width: Math.round(w * 0.82) };
   }
@@ -935,7 +988,11 @@
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerUp);
     canvas.addEventListener('lostpointercapture', onPointerUp);
-    canvas.addEventListener('pointerleave', () => { if (!current) setHover(null); });
+    canvas.addEventListener('pointerleave', () => {
+      if (current) return;
+      setHover(null);
+      if (rubAt) { rubAt = null; scheduleRedraw(); }
+    });
 
     textInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); commitText(); }
@@ -975,6 +1032,7 @@
     current = null;
     erasing = null;
     hover = null;
+    rubAt = null;
     target = targetImg || null;
     onDone = done;
     startJson = snapshot();

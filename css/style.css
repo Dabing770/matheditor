@@ -355,6 +355,8 @@ kbd {
   z-index: 20;
   padding: 0 12px 8px;
   background: var(--canvas);
+  /* The split view slides out past the right edge without making the page scroll sideways. */
+  overflow-x: clip;
 }
 .toolbar {
   display: grid;
@@ -402,7 +404,63 @@ kbd {
   min-width: 0;
 }
 .chars-row { grid-row: 1; }
-.commands { grid-row: 2; flex-wrap: wrap; }
+.row2 { grid-row: 2; gap: 8px; }
+.commands { display: flex; align-items: center; gap: 2px; flex: 1 1 auto; min-width: 0; flex-wrap: wrap; }
+
+/* Text formatting at the end of the second row, as in the Docs toolbar. */
+.format-group { flex: none; align-self: flex-start; display: flex; align-items: center; gap: 2px; height: 40px; margin-left: auto; }
+.format-group .tb-sep { margin: 0 3px; }
+.tb-select {
+  appearance: none;
+  height: 32px;
+  padding: 0 24px 0 8px;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent var(--select-chevron) no-repeat right 6px center / 12px 12px;
+  color: var(--label);
+  font-size: 13px;
+  cursor: pointer;
+}
+.tb-select:hover { background-color: var(--fill); }
+.tb-select option { color: initial; }
+.zoom-select { width: 72px; font-variant-numeric: tabular-nums; }
+.style-select { width: 124px; }
+.fmt-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent;
+  color: var(--label);
+  cursor: pointer;
+  transition: background-color .12s var(--ease);
+}
+.fmt-btn:hover { background: var(--fill); }
+.fmt-btn:active { background: var(--fill-press); }
+.fmt-btn[aria-pressed="true"] { background: var(--accent-tint-press); color: var(--accent-text); }
+.font-size { display: inline-flex; align-items: center; gap: 1px; }
+.fs-step { width: 26px; }
+.fs-input {
+  width: 40px;
+  height: 26px;
+  padding: 0 2px;
+  border: 1px solid var(--separator-strong);
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--label);
+  font-size: 13px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.fs-input:focus { outline: 2px solid var(--focus-ring); outline-offset: 0; border-color: transparent; }
+/* While a formula is open, the text controls wait. */
+body.math-mode .needs-text { opacity: .4; pointer-events: none; }
 
 .chars { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
 .chars.popular { flex: 1 1 auto; min-width: 0; }
@@ -501,7 +559,12 @@ body.math-mode .cmd { color: var(--accent-text); }
 
 .workspace {
   flex: 1;
+  position: relative;
+}
+/* Scrolls sideways when the zoomed page is wider than the window. */
+.paper-scroll {
   padding: 18px 16px 48px;
+  overflow-x: auto;
 }
 
 /* One A4 sheet, like a page in Google Docs. Size, margins and type match the PDF and print-out,
@@ -518,6 +581,45 @@ body.math-mode .cmd { color: var(--accent-text); }
   box-shadow: var(--paper-shadow);
   color-scheme: light;
   cursor: text;
+  position: relative;
+}
+/* A full A4 width when there is room for it (set by the script; zoomed pages scroll sideways). */
+.paper.a4 { width: 210mm; max-width: none; }
+
+/* ---------- page view ---------- */
+
+/* Measures the zoom. */
+.page-probe { position: absolute; top: 0; left: 0; width: 1px; height: 100px; visibility: hidden; pointer-events: none; }
+/* The canvas between two sheets and the page numbers, drawn over the one long paper. */
+.page-layer { position: absolute; inset: 0; pointer-events: none; }
+.sheet-gap {
+  position: absolute;
+  left: -6px;
+  right: -6px;
+  height: 12px;
+  background: var(--canvas);
+}
+.sheet-gap::before, .sheet-gap::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 1px;
+  background: var(--sheet-edge, rgba(60, 64, 67, .2));
+}
+.sheet-gap::before { top: -1px; }
+.sheet-gap::after { bottom: -1px; }
+.page-number {
+  position: absolute;
+  left: 0;
+  right: 0;
+  transform: translateY(-50%);
+  font-family: var(--font-doc);
+  font-size: 9pt;
+  line-height: 1;
+  color: #6e6e6e;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .editor {
@@ -540,6 +642,50 @@ body.math-mode .cmd { color: var(--accent-text); }
   pointer-events: none;
 }
 .editor > div { min-height: 1.75em; }
+
+/* Headings and lists: the same in the editor, the PDF and the history preview.
+   Space is padding, not margin, so nothing collapses and the page view can measure every line. */
+:is(.editor, .pdf-page, .history-body) :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: pre-wrap;
+}
+:is(.editor, .pdf-page, .history-body) h1 { font-size: 20pt; padding: 10pt 0 4pt; }
+:is(.editor, .pdf-page, .history-body) h2 { font-size: 16pt; padding: 8pt 0 3pt; }
+:is(.editor, .pdf-page, .history-body) :is(h3, h4, h5, h6) { font-size: 14pt; padding: 6pt 0 2pt; }
+:is(.editor, .pdf-page, .history-body) :is(ul, ol) { margin: 0; padding-left: 1.6em; }
+:is(.editor, .pdf-page, .history-body) li { min-height: 1.75em; }
+/* A heading reached from the outline stops below the sticky toolbar. */
+.editor :is(h1, h2, h3, h4, h5, h6) { scroll-margin-top: calc(var(--dock-h, 120px) + 16px); }
+.history-body h1 { font-size: 20px; }
+.history-body h2 { font-size: 17px; }
+.history-body :is(h3, h4, h5, h6) { font-size: 15px; }
+
+/* A page break: a dashed line on screen, nothing in the PDF but a new page. */
+.editor hr.page-break, .history-body hr.page-break {
+  position: relative;
+  height: 1.75em;
+  margin: 0;
+  border: 0;
+  overflow: visible;
+  background: repeating-linear-gradient(90deg, #b9bfc9 0 6px, transparent 6px 11px) center / 100% 1px no-repeat;
+  cursor: default;
+}
+.editor hr.page-break::after, .history-body hr.page-break::after {
+  content: var(--pb-label, "");
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 0 10px;
+  background: var(--paper);
+  color: #7c828c;
+  font: 500 11px/1 var(--font-ui);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.pdf-page hr.page-break { height: 0; margin: 0; border: 0; break-after: page; page-break-after: always; }
 
 .editor img.math {
   cursor: pointer;
@@ -1070,6 +1216,56 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 .fit-tools { display: flex; flex-wrap: wrap; gap: 0 4px; }
 .fit-import-bar { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 2px 0 10px; padding: 8px 10px; border-radius: 10px; background: var(--fill-soft); }
 .fit-import-bar[hidden], #fit-sheet-wrap[hidden] { display: none; }
+/* Calculated columns: worked out from a formula, so they are read, not typed. */
+@media (min-width: 761px) { .fit-layout.has-calc { grid-template-columns: minmax(300px, 470px) minmax(0, 1fr); } }
+.fit-calc-head { vertical-align: top; min-width: 118px; }
+.fit-expr-row { display: flex; align-items: center; gap: 3px; margin-top: 3px; }
+.fit-expr-row .fit-eqsign { color: var(--label-2); font-size: 13px; }
+.fit-table .field.fit-expr { flex: 1; min-width: 0; min-height: 26px; padding: 0 6px; font-family: var(--font-mono); font-size: 12px; }
+.fit-calc-remove.btn.icon-only { width: 24px; min-height: 24px; flex: none; }
+.fit-calc-remove .ico { width: 14px; height: 14px; }
+.fit-table .field.has-error { box-shadow: inset 0 0 0 1.5px var(--danger); }
+.fit-calc-cell {
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-s);
+  background: var(--accent-tint);
+  color: var(--label);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.fit-axes[hidden] { display: none; }
+.fit-axes:not([hidden]) + .settings-row { box-shadow: inset 0 1px 0 var(--separator); }
+.fit-group-title { margin: 14px 2px 6px; font-size: 13px; font-weight: 600; color: var(--label-2); }
+.fit-at { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 14px; }
+.fit-var { font-family: "Times New Roman", var(--font-math); font-style: italic; font-size: 16px; }
+.fit-num.field { width: 72px; min-height: 30px; padding: 0 8px; text-align: right; font-variant-numeric: tabular-nums; }
+/* A file dragged over the data window: the whole window takes it. */
+.file-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius-l);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  color: var(--accent-text);
+  font-size: 15px;
+  font-weight: 600;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .15s var(--ease), visibility 0s .15s;
+}
+.file-drop .ico { width: 32px; height: 32px; stroke-width: 1.6; }
+.file-over .file-drop { opacity: 1; visibility: visible; transition: opacity .1s var(--ease); }
 .fit-import-bar label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .fit-import-bar .popup { max-width: 170px; }
 .fit-axis { font-family: "Times New Roman", var(--font-math); font-style: italic; font-size: 16px; }
@@ -1124,6 +1320,9 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
 }
 .draw-canvas[data-tool="text"] { cursor: text; }
 .draw-canvas[data-tool="eraser"] { cursor: cell; }
+/* The pixel eraser shows a circle as big as it rubs instead of a pointer. */
+.draw-canvas[data-tool="rub"] { cursor: none; }
+@media (pointer: coarse) { .draw-canvas[data-tool="rub"] { cursor: auto; } }
 .draw-text {
   position: absolute;
   min-width: 120px;
@@ -1159,6 +1358,177 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   from { opacity: 0; transform: translate(-50%, 8px); }
 }
 
+/* ---------- split view: MAFY tables on the right ---------- */
+
+/* It hangs from the bottom of the sticky toolbar, so the browser moves the two as one while the
+   page scrolls: no gap opens between them. While the title bar is still in view the panel reaches
+   past the bottom of the window by --side-lift; the site's frame stops at the window's edge. */
+.side-panel {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  width: var(--side-w, 440px);
+  height: calc(100vh - var(--dock-h, 120px));
+  height: calc(100dvh - var(--dock-h, 120px));
+  padding: 0 12px 0 14px;
+}
+/* A sheet beside the page: its right edge lines up with the toolbar's, and it runs off the bottom
+   of the window like the paper does. */
+.side-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: var(--chrome-solid);
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 0 0 .5px var(--separator);
+}
+/* The page and the status bar keep clear of the panel. */
+body.split .workspace, body.split .statusbar { margin-right: var(--side-w, 440px); }
+.side-head { display: flex; align-items: center; gap: 2px; min-height: 42px; padding: 4px 6px 4px 16px; }
+.side-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--label-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-head .btn.icon-only .ico { color: var(--label-2); }
+.side-body { position: relative; flex: 1; min-height: 0; padding-bottom: var(--side-lift, 0px); background: #ffffff; }
+/* The site fades in once it has loaded, instead of appearing half drawn. */
+.side-body iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+  color-scheme: light;
+  opacity: 0;
+  transition: opacity .24s var(--ease);
+}
+.side-body iframe.ready { opacity: 1; }
+/* While the width changes: the site holds still against the right edge, under frosted glass. */
+.side-body.frozen iframe { position: absolute; top: 0; right: 0; bottom: var(--side-lift, 0px); height: auto; }
+.side-body::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--chrome-solid) 50%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .2s var(--ease);
+}
+.side-body.frozen::after { opacity: 1; transition-duration: .1s; }
+@media (prefers-reduced-transparency: reduce) {
+  .side-body::after { background: var(--chrome-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+.side-status {
+  position: absolute;
+  inset: 0 0 var(--side-lift, 0px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 24px;
+  background: var(--chrome-solid);
+  color: var(--label-2);
+  font-size: 13px;
+  text-align: center;
+}
+/* The gap left of the sheet holds a grip, as in a split view on an iPad: drag it to change the
+   width, or throw it to the right to close the tables. */
+.side-resizer {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: var(--side-lift, 0px);
+  left: -4px;
+  width: 18px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.side-grip {
+  position: absolute;
+  top: 50%;
+  left: 7px;
+  width: 4px;
+  height: 36px;
+  border-radius: 2px;
+  background: var(--separator-strong);
+  transform: translateY(-50%);
+  transition: background-color .12s var(--ease), height .16s var(--ease);
+}
+.side-resizer:hover .side-grip, .side-resizer:focus-visible .side-grip { background: var(--label-2); height: 48px; }
+body.resizing-side .side-grip { background: var(--accent); height: 64px; }
+.side-resizer:focus-visible { outline: none; }
+.side-resizer:focus-visible .side-grip { box-shadow: 0 0 0 3px var(--focus-ring); }
+body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-select: none; }
+body.resizing-side iframe, body.dragging-sheet iframe { pointer-events: none; }
+.tool-btn[aria-pressed="true"] { background: var(--accent-tint-press); }
+
+/* ---------- outline (left of the page, as in Docs) ---------- */
+
+.outline-rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 15;
+  width: 236px;
+  pointer-events: none;
+}
+.outline {
+  position: sticky;
+  top: calc(var(--dock-h, 120px) + 12px);
+  display: flex;
+  flex-direction: column;
+  width: 208px;
+  max-height: calc(100vh - var(--dock-h, 120px) - 32px);
+  margin: 18px 0 0 16px;
+  pointer-events: auto;
+}
+/* Not enough room beside the page: a card over its left edge. */
+.outline.floating {
+  padding: 4px 4px 8px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  box-shadow: 0 0 0 .5px var(--separator), 0 8px 24px rgba(0, 0, 0, .14);
+}
+.outline-head { display: flex; align-items: center; gap: 4px; padding: 2px 0 6px 10px; }
+.outline-head h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; color: var(--label-2); }
+.outline-list { display: flex; flex-direction: column; gap: 1px; min-height: 0; overflow-y: auto; }
+.outline-item {
+  appearance: none;
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent;
+  color: var(--label);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.outline-item[data-level="1"] { font-weight: 600; }
+.outline-item[data-level="2"] { padding-left: 22px; }
+.outline-item[data-level="3"] { padding-left: 34px; color: var(--label-2); }
+.outline-item.blank { color: var(--label-2); font-style: italic; }
+.outline-item:hover { background: var(--fill); }
+.outline-item[aria-current="true"] { background: var(--accent-tint); color: var(--accent-text); }
+.outline-empty { margin: 4px 10px; font-size: 12.5px; }
+
 /* ---------- PDF export page (rendered off-screen by html2pdf) ---------- */
 
 .pdf-page {
@@ -1171,15 +1541,8 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   white-space: pre-wrap;
   overflow-wrap: break-word;
 }
-.pdf-page h1 {
-  font-size: 18pt;
-  line-height: 1.3;
-  margin: 0 0 14pt;
-  padding-bottom: 6pt;
-  border-bottom: 0.5pt solid #d0d4db;
-  white-space: normal;
-}
-.pdf-page .pl { min-height: 1.75em; }
+.pdf-page > div { min-height: 1.75em; }
+.pdf-page img.math { padding: 0 1px; }
 .pdf-page img.pasted { max-width: 100%; height: auto; vertical-align: bottom; }
 
 /* ---------- touch: 44 pt targets ---------- */
@@ -1194,6 +1557,12 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   .btn.close { width: 44px; min-height: 44px; }
   .sym { min-width: 44px; height: 44px; font-size: 19px; }
   .cmd { min-width: 48px; height: 44px; }
+  .format-group { height: 44px; }
+  .fmt-btn { width: 44px; height: 44px; }
+  .fs-step { width: 36px; }
+  .fs-input { height: 34px; }
+  .tb-select { height: 44px; }
+  .outline-item { min-height: 44px; }
   .insert-math kbd { display: none; }
 }
 
@@ -1232,13 +1601,16 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   .chars.popular { flex: 1 0 100%; }
   .chars-row .tools-sep { display: none; }
   .chars-row .more { padding: 0 6px; }
-  .chars.popular, .commands {
+  /* The templates and the text formatting share one row that scrolls sideways. */
+  .chars.popular, .row2 {
     flex-wrap: nowrap;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
   }
-  .chars.popular::-webkit-scrollbar, .commands::-webkit-scrollbar { display: none; }
+  .chars.popular::-webkit-scrollbar, .row2::-webkit-scrollbar { display: none; }
+  .commands { flex: none; flex-wrap: nowrap; }
+  .format-group { margin-left: 0; }
   .tb-panel { max-height: 35vh; }
 
   .tool-btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -1250,8 +1622,51 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   .history-paper { max-height: 45vh; }
   .draw-actions { margin-left: 0; }
 
-  .workspace { padding: 0; }
+  .paper-scroll { padding: 0; }
   .paper { padding: 24px 18px 56px; box-shadow: none; min-height: calc(100vh - 200px); }
+  /* On a phone the split view is a sheet over the lower half of the screen; drag its top bar down
+     to put it away. */
+  .side-panel {
+    position: fixed;
+    z-index: 30;
+    top: auto;
+    left: 0;
+    bottom: 0;
+    width: auto;
+    height: 50vh;
+    height: 50dvh;
+    padding: 0;
+  }
+  /* Pulled up a little, the sheet still reaches the bottom of the screen. */
+  .side-panel::after {
+    content: "";
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 120px;
+    background: #ffffff;
+  }
+  .side-card {
+    border-radius: var(--radius-l) var(--radius-l) 0 0;
+    box-shadow: 0 0 0 .5px var(--separator), 0 -6px 20px rgba(0, 0, 0, .16);
+  }
+  .side-head { position: relative; padding-top: 12px; touch-action: none; }
+  .side-head::before {
+    content: "";
+    position: absolute;
+    top: 5px;
+    left: 50%;
+    width: 36px;
+    height: 5px;
+    margin-left: -18px;
+    border-radius: 3px;
+    background: var(--separator-strong);
+  }
+  .side-body, .side-status, .side-resizer { --side-lift: 0px; }
+  .side-resizer { display: none; }
+  body.split .workspace, body.split .statusbar { margin-right: 0; }
+  body.split { padding-bottom: 50vh; padding-bottom: 50dvh; }
   .title-box::after, .doc-title { font-size: 16px; }
   .math-editor { min-width: 0; width: 100%; }
 }
@@ -1274,10 +1689,14 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   @page { size: A4; margin: 18mm 16mm; }
   body { background: #fff; display: block; }
   .topbar, .toolbar-dock, .statusbar, .toast, .img-resizer, dialog { display: none !important; }
-  .workspace { padding: 0; }
-  .paper { background: #fff; box-shadow: none; margin: 0; padding: 0; width: auto; max-width: none; min-height: 0; border-radius: 0; }
+  .workspace, .paper-scroll { padding: 0; overflow: visible; }
+  body.split, body.split .workspace, body.split .statusbar { margin: 0 !important; padding: 0 !important; }
+  .paper { background: #fff; box-shadow: none; margin: 0; padding: 0; width: auto !important; max-width: none; min-height: 0 !important; border-radius: 0; zoom: 1 !important; }
+  .page-layer, .outline-rail, .side-panel { display: none !important; }
   .editor { min-height: 0; }
   .editor.is-empty::before { content: none; }
-  .editor > div { break-inside: avoid; }
+  .editor > div, .editor li, .editor :is(h1, h2, h3, h4, h5, h6) { break-inside: avoid; }
+  .editor :is(h1, h2, h3, h4, h5, h6) { break-after: avoid; }
+  .editor hr.page-break { height: 0; visibility: hidden; break-after: page; }
   .editor img.math:hover { background: none; box-shadow: none; }
 }

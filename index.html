@@ -7,7 +7,7 @@
   <meta name="description" content="Write maths in the browser: text and formulas together, formulas typed visually or as LaTeX, saved as LaTeX or PDF.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232457c5'/%3E%3Ctext x='32' y='46' font-size='40' text-anchor='middle' fill='white' font-family='Georgia,serif'%3E%E2%88%91%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@digabi/mathquill@0.10.12/build/mathquill.css">
-  <link rel="stylesheet" href="css/style.css?v=2026-12-13d">
+  <link rel="stylesheet" href="css/style.css?v=2026-12-13j">
   <script>
     window.MathJax = {
       tex: { packages: { '[+]': ['ams'] } },
@@ -94,16 +94,88 @@
           <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16l.9-3.6 8.6-8.6a1.4 1.4 0 0 1 2 0l.7.7a1.4 1.4 0 0 1 0 2l-8.6 8.6z"/><path d="M12.3 5l2.7 2.7"/></svg>
           <span data-i18n="draw">Draw</span>
         </button>
+        <button type="button" id="btn-mafy" class="tool-btn" aria-pressed="false" aria-controls="side-panel" data-i18n-title="mafyTitle">
+          <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.75 4.75a1.5 1.5 0 0 1 1.5-1.5h11.5a1.5 1.5 0 0 1 1.5 1.5v10.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M10.5 3.25v13.5M10.5 7.75h6.75M10.5 12.25h6.75M13.85 7.75v9"/></svg>
+          <span>MAFY</span>
+        </button>
       </div>
-      <div id="math-commands" class="tb-row commands"></div>
+      <div class="tb-row row2">
+        <div id="math-commands" class="commands"></div>
+        <!-- Text formatting, as in the Google Docs toolbar -->
+        <div class="format-group" role="group" data-i18n-title="formatting">
+          <select id="zoom-select" class="tb-select zoom-select" data-i18n-title="zoom"></select>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <select id="style-select" class="tb-select style-select needs-text" data-i18n-title="styleLabel">
+            <option value="p" data-i18n="styleNormal">Normal text</option>
+            <option value="h1" data-i18n="styleH1">Heading 1</option>
+            <option value="h2" data-i18n="styleH2">Heading 2</option>
+            <option value="h3" data-i18n="styleH3">Heading 3</option>
+          </select>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <span class="font-size needs-text">
+            <button type="button" id="font-smaller" class="fmt-btn fs-step" data-i18n-title="fontSmaller">
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 10h9"/></svg>
+            </button>
+            <input type="text" id="font-size" class="fs-input" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-title="fontSize">
+            <button type="button" id="font-bigger" class="fmt-btn fs-step" data-i18n-title="fontBigger">
+              <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 10h9M10 5.5v9"/></svg>
+            </button>
+          </span>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <button type="button" id="btn-ul" class="fmt-btn needs-text" aria-pressed="false" data-i18n-title="bulletList">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle class="dot" cx="4.5" cy="5.5" r=".9"/><circle class="dot" cx="4.5" cy="10" r=".9"/><circle class="dot" cx="4.5" cy="14.5" r=".9"/><path d="M8 5.5h8.5M8 10h8.5M8 14.5h8.5"/></svg>
+          </button>
+          <button type="button" id="btn-ol" class="fmt-btn needs-text" aria-pressed="false" data-i18n-title="numberedList">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.4 4.3 4.6 3.6v3.6"/><path d="M3.3 9.4a1.1 1.1 0 0 1 2.1.3c0 .8-2.1 1.5-2.1 2.4h2.2"/><path d="M3.3 14.2h2.1l-1.2 1.3a1.1 1.1 0 1 1-1 1.6"/><path d="M8.5 5.5h8M8.5 10.5h8M8.5 15.5h8"/></svg>
+          </button>
+          <button type="button" id="btn-pagebreak" class="fmt-btn needs-text" data-i18n-title="pageBreak">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.75V7.5h10V2.75M5 17.25V12.5h10v4.75"/><path d="M2.75 10h1.5M7 10h2M11 10h2M15.75 10h1.5"/></svg>
+          </button>
+          <button type="button" id="btn-outline" class="fmt-btn" aria-pressed="false" data-i18n-title="outline">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 5h13M6.5 9h10M6.5 13h10M3.5 17h13"/></svg>
+          </button>
+        </div>
+      </div>
       <div id="all-chars" class="tb-panel" hidden></div>
     </div>
+    <!-- Split view: the MAFY tables (mafytaulukot.fi) beside the page. It hangs from the toolbar,
+         so the two move together when the page scrolls. -->
+    <aside id="side-panel" class="side-panel" aria-labelledby="side-title" hidden>
+      <div id="side-resizer" class="side-resizer" role="separator" aria-orientation="vertical" aria-controls="side-panel" tabindex="0" data-i18n-title="sideResize"><span class="side-grip" aria-hidden="true"></span></div>
+      <div class="side-card">
+        <div class="side-head">
+          <h2 id="side-title" class="side-title">MAFY-taulukot</h2>
+          <button type="button" id="side-home" class="btn plain icon-only" data-i18n-title="sideHome">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.25 9.25 10 3.5l6.75 5.75"/><path d="M5 8v7.25a1 1 0 0 0 1 1h2.75v-4.5h2.5v4.5H14a1 1 0 0 0 1-1V8"/></svg>
+          </button>
+          <a id="side-newtab" class="btn plain icon-only" href="https://mafytaulukot.fi/" target="_blank" rel="noopener noreferrer" data-i18n-title="sideNewTab">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M11.25 3.25h5.5v5.5M16.5 3.5l-7.25 7.25"/><path d="M14.25 11.75v3.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5h3.5"/></svg>
+          </a>
+          <button type="button" id="side-close" class="btn close" data-i18n-title="sideClose"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
+        </div>
+        <div id="side-body" class="side-body">
+          <p id="side-status" class="side-status" role="status" hidden></p>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <main class="workspace">
-    <article class="paper">
-      <div id="editor" class="editor" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true"></div>
-    </article>
+    <div class="outline-rail">
+      <aside id="outline" class="outline" aria-labelledby="outline-title" hidden>
+        <div class="outline-head">
+          <h2 id="outline-title" data-i18n="outline">Outline</h2>
+          <button type="button" id="outline-close" class="btn close" data-i18n-title="outlineHide"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
+        </div>
+        <nav id="outline-list" class="outline-list"></nav>
+        <p id="outline-empty" class="hint outline-empty" data-i18n="outlineEmpty"></p>
+      </aside>
+    </div>
+    <div class="paper-scroll">
+      <article class="paper">
+        <div id="editor" class="editor" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true"></div>
+      </article>
+    </div>
   </main>
 
   <footer class="statusbar">
@@ -167,8 +239,21 @@
         <label for="fit-enabled" data-i18n="settingFit">Measurement data</label>
         <input type="checkbox" id="fit-enabled" class="switch" role="switch">
       </div>
+      <div class="settings-row">
+        <label for="mafy-enabled" data-i18n="settingMafy">MAFY tables (split view)</label>
+        <input type="checkbox" id="mafy-enabled" class="switch" role="switch">
+      </div>
     </div>
     <p class="hint settings-hint" data-i18n="settingPlotHint"></p>
+
+    <h3 class="settings-label" data-i18n="settingsPage">Page</h3>
+    <div class="settings-group">
+      <div class="settings-row">
+        <label for="page-numbers" data-i18n="settingPageNumbers">Page numbers</label>
+        <input type="checkbox" id="page-numbers" class="switch" role="switch">
+      </div>
+    </div>
+    <p class="hint settings-hint" data-i18n="settingPageNumbersHint"></p>
 
     <h3 class="settings-label" data-i18n="language">Language</h3>
     <div class="settings-group">
@@ -274,6 +359,10 @@
   </dialog>
 
   <dialog id="fit-dialog" class="dialog wide tool-dialog" data-keep-open>
+    <div class="file-drop" aria-hidden="true">
+      <svg class="ico" viewBox="0 0 20 20"><path d="M10 3.5v9M6.5 9 10 12.5 13.5 9"/><path d="M3.75 13.5v1.75a1.25 1.25 0 0 0 1.25 1.25h10a1.25 1.25 0 0 0 1.25-1.25V13.5"/></svg>
+      <span data-i18n="fitDrop">Drop to import the data</span>
+    </div>
     <header class="dialog-head">
       <h2 data-i18n="fitTitle">Measurement data</h2>
       <button type="button" class="btn close" data-close data-i18n-title="close"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
@@ -296,6 +385,10 @@
             <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg>
             <span data-i18n="fitAddRows">Add rows</span>
           </button>
+          <button type="button" id="fit-add-calc" class="btn plain plot-add" data-i18n-title="fitAddCalcTitle">
+            <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 4.5h13v11h-13zM10 4.5v11"/><path d="M12.5 8.5h2.5M12.5 11.5h2.5"/></svg>
+            <span data-i18n="fitAddCalc">Calculated column</span>
+          </button>
           <button type="button" id="fit-import" class="btn plain plot-add" data-i18n-title="fitImportTitle">
             <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v9M6.5 9 10 12.5 13.5 9"/><path d="M3.75 13.5v1.75a1.25 1.25 0 0 0 1.25 1.25h10a1.25 1.25 0 0 0 1.25-1.25V13.5"/></svg>
             <span data-i18n="fitImport">Import data file</span>
@@ -308,6 +401,16 @@
           <label><span class="fit-axis">y</span> <select id="fit-ycol" class="popup"></select></label>
         </div>
         <div class="settings-group plot-options">
+          <div id="fit-axes" class="fit-axes" hidden>
+            <div class="settings-row">
+              <label for="fit-axis-x" data-i18n="fitAxisX">Horizontal axis</label>
+              <select id="fit-axis-x" class="popup"></select>
+            </div>
+            <div class="settings-row">
+              <label for="fit-axis-y" data-i18n="fitAxisY">Vertical axis</label>
+              <select id="fit-axis-y" class="popup"></select>
+            </div>
+          </div>
           <div class="settings-row">
             <label for="fit-model" data-i18n="fitModel">Fit</label>
             <select id="fit-model" class="popup"></select>
@@ -325,6 +428,22 @@
             <input type="checkbox" id="fit-eq" class="switch" role="switch">
           </div>
         </div>
+        <h3 class="fit-group-title" data-i18n="fitAnalysis">Analysis</h3>
+        <div class="settings-group fit-analysis">
+          <div class="settings-row">
+            <label for="fit-interp" data-i18n="fitInterp">Interpolate</label>
+            <span class="fit-at"><span class="fit-var"></span> = <input id="fit-interp" class="field fit-num" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></span>
+          </div>
+          <div class="settings-row">
+            <label for="fit-tangent" data-i18n="fitTangent">Tangent (derivative)</label>
+            <span class="fit-at"><span class="fit-var"></span> = <input id="fit-tangent" class="field fit-num" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></span>
+          </div>
+          <div class="settings-row">
+            <label for="fit-int-a" data-i18n="fitIntegral">Integral (area)</label>
+            <span class="fit-at"><input id="fit-int-a" class="field fit-num" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-title="fitFrom"> … <input id="fit-int-b" class="field fit-num" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-i18n-title="fitTo"></span>
+          </div>
+        </div>
+        <p class="hint" data-i18n="fitAnalysisHint"></p>
         <p class="hint" data-i18n="fitHelp"></p>
         <p id="fit-error" class="hint error-text" aria-live="polite"></p>
       </div>
@@ -364,14 +483,14 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@digabi/mathquill@0.10.12/build/mathquill.min.js"></script>
   <!-- Raise ?v= on every release, so a browser never mixes a new page with old cached scripts. -->
-  <script src="js/i18n.js?v=2026-12-13d"></script>
-  <script src="js/symbols.js?v=2026-12-13d"></script>
-  <script src="js/latex.js?v=2026-12-13d"></script>
-  <script src="js/db.js?v=2026-12-13d"></script>
-  <script src="js/plot.js?v=2026-12-13d"></script>
-  <script src="js/draw.js?v=2026-12-13d"></script>
-  <script src="js/fit.js?v=2026-12-13d"></script>
-  <script src="js/markdown.js?v=2026-12-13d"></script>
-  <script src="js/app.js?v=2026-12-13d"></script>
+  <script src="js/i18n.js?v=2026-12-13j"></script>
+  <script src="js/symbols.js?v=2026-12-13j"></script>
+  <script src="js/latex.js?v=2026-12-13j"></script>
+  <script src="js/db.js?v=2026-12-13j"></script>
+  <script src="js/plot.js?v=2026-12-13j"></script>
+  <script src="js/draw.js?v=2026-12-13j"></script>
+  <script src="js/fit.js?v=2026-12-13j"></script>
+  <script src="js/markdown.js?v=2026-12-13j"></script>
+  <script src="js/app.js?v=2026-12-13j"></script>
 </body>
 </html>

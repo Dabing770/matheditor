@@ -28,7 +28,7 @@
   const SETTINGS_KEY = 'matheditor.settings.v1';
   const canPickFolder = window.isSecureContext && typeof window.showDirectoryPicker === 'function';
   const canPickFile = window.isSecureContext && typeof window.showSaveFilePicker === 'function';
-  const settings = { useFolder: false, askEachTime: false, plot: true, fit: true, exportFormat: 'tex' };
+  const settings = { useFolder: false, askEachTime: false, plot: true, fit: true, exportFormat: 'tex', pageNumbers: true, zoom: 1, outline: false };
   try { Object.assign(settings, JSON.parse(store.get(SETTINGS_KEY) || '{}')); } catch (e) { /* keep defaults */ }
   let saveFolder = null; // FileSystemDirectoryHandle, kept in IndexedDB
   const savedThisSession = new Set(); // names already written to the folder, so re-saving does not ask again
@@ -55,6 +55,9 @@
     titleInput.placeholder = t('titlePlaceholder');
     syncTitle();
     editor.dataset.placeholder = t('editorPlaceholder');
+    document.documentElement.style.setProperty('--pb-label', JSON.stringify(t('pageBreakLabel')));
+    scheduleOutline();
+    if (sideStatusKey) sideStatus.textContent = t(sideStatusKey);
     $('#lang-select').value = lang;
     $$('.char-group-title').forEach(el => { el.textContent = t('groups')[el.dataset.group] || ''; });
     moreButton.textContent = allChars.hidden ? t('more') : t('less');
@@ -84,6 +87,7 @@
   const statusEl = $('#status');
   const statsEl = $('#stats');
   const toastEl = $('#toast');
+  const paper = $('.paper');
 
   const MQ = window.MathQuill.getInterface(2);
   document.execCommand('defaultParagraphSeparator', false, 'div');
@@ -241,12 +245,16 @@
 
     $('#plot-enabled').checked = settings.plot !== false;
     $('#fit-enabled').checked = settings.fit !== false;
+    $('#mafy-enabled').checked = settings.mafy !== false;
+    $('#page-numbers').checked = settings.pageNumbers !== false;
     applyToolSettings();
   }
 
   function applyToolSettings() {
     $('#btn-graph').hidden = settings.plot === false;
     $('#btn-fit').hidden = settings.fit === false;
+    $('#btn-mafy').hidden = settings.mafy === false;
+    if (settings.mafy === false && document.body.classList.contains('split')) setSide(false, { remember: false });
   }
 
   async function loadSaveFolder() {
@@ -371,7 +379,15 @@
     ensureStructure();
     const r = document.createRange();
     let last = editor.lastChild;
-    if (last && last.nodeType === 1 && last.tagName === 'DIV') {
+    // A page break is never the last thing: there is always a line after it to write on.
+    if (last && last.nodeType === 1 && last.tagName === 'HR') {
+      const line = document.createElement('div');
+      line.innerHTML = '<br>';
+      editor.appendChild(line);
+      last = line;
+    }
+    while (last && last.nodeType === 1 && (last.tagName === 'UL' || last.tagName === 'OL') && last.lastChild) last = last.lastChild;
+    if (last && last.nodeType === 1 && /^(DIV|LI|P|H[1-6])$/.test(last.tagName)) {
       const tail = last.lastChild;
       if (tail && tail.nodeType === 1 && tail.tagName === 'BR') r.setStartBefore(tail);
       else { r.selectNodeContents(last); r.collapse(false); }
@@ -662,9 +678,11 @@
   function updateStats() {
     const all = countStats();
     const sel = selectionStats();
-    statsEl.textContent = sel
+    let text = sel
       ? t('statsSelected', { chars: all.chars, formulas: all.formulas, selChars: sel.chars, selFormulas: sel.formulas })
       : t('statsBar', all);
+    if (pageCount) text += ' · ' + (pageCount === 1 ? t('pagesOne') : t('pagesMany', { n: pageCount }));
+    statsEl.textContent = text;
   }
 
   // Selecting text shows how long that part is (one answer of several, for example).
@@ -675,7 +693,7 @@
   });
 
   function updateEmptyState() {
-    const empty = !editor.textContent.trim() && !editor.querySelector('img, .math-editor');
+    const empty = !editor.textContent.trim() && !editor.querySelector('img, .math-editor, hr, li, h1, h2, h3, h4, h5, h6');
     editor.classList.toggle('is-empty', empty);
   }
 
@@ -684,6 +702,8 @@
     updateStats();
     scheduleSave();
     if (recordHistory) scheduleRecord();
+    schedulePaginate();
+    scheduleOutline();
   }
 
   /* ================= equation editor ================= */
@@ -1119,12 +1139,48 @@
     if (mod && key === 'e') { e.preventDefault(); openMathEditorAtCaret(); return; }
     if (mod && !e.shiftKey && key === 'z') { e.preventDefault(); undo(); return; }
     if (mod && (key === 'y' || (e.shiftKey && key === 'z'))) { e.preventDefault(); redo(); return; }
+    // Google Docs keys. (Ctrl+Alt is AltGr on Finnish keyboards, so it is left alone.)
+    if (mod && !e.altKey && key === 'Enter') { e.preventDefault(); insertPageBreak(); return; }
+    // The physical key counts (Shift changes the character on Finnish keyboards); the character
+    // is a fallback for input that has no key code.
+    const code = e.code || ({ '7': 'Digit7', '8': 'Digit8', '.': 'Period', '>': 'Period', ',': 'Comma', '<': 'Comma' })[e.key] || '';
+    if (mod && e.shiftKey && !e.altKey && (code === 'Digit7' || code === 'Digit8')) {
+      e.preventDefault();
+      toggleList(code === 'Digit7' ? 'ol' : 'ul');
+      return;
+    }
+    if (mod && e.shiftKey && !e.altKey && (code === 'Period' || code === 'Comma')) {
+      e.preventDefault();
+      stepFontSize(code === 'Period' ? 1 : -1);
+      return;
+    }
+    // Tab in a list item nests it one level deeper, Shift+Tab moves it back out.
+    if (key === 'Tab' && !mod && !e.altKey && caretListItem()) {
+      e.preventDefault();
+      document.execCommand(e.shiftKey ? 'outdent' : 'indent');
+      liftBlocks();
+      contentChanged();
+      updateFormatState();
+    }
   });
 
   editor.addEventListener('input', e => {
     if (inMathEditor(e.target)) return;
     if (ensureStructure()) placeCaret(editor.firstChild, 'inside');
+    // Text typed after choosing a size with nothing selected.
+    if (pendingSize) adoptFontSize(pendingSize);
+    liftBlocks();
     contentChanged();
+  });
+
+  // A page break is selected as a whole with a click, ready for Delete.
+  editor.addEventListener('mousedown', e => {
+    const hr = e.target.closest && e.target.closest('hr.page-break');
+    if (!hr || e.button !== 0) return;
+    e.preventDefault();
+    const r = document.createRange();
+    r.selectNode(hr);
+    focusEditorAt(r);
   });
 
   editor.addEventListener('click', e => {
@@ -1142,6 +1198,925 @@
     e.preventDefault();
     openMathEditor(img.dataset.latex || img.alt || '', img);
   });
+
+  /* ================= pages ================= */
+
+  /*
+   * The page view, as in Google Docs: the text sits on A4 sheets with the PDF's margins, and a line
+   * that would be cut by the end of a page starts the next one. The breaks are worked out the way
+   * html2pdf makes them in the PDF (every line is kept whole, a page break fills the rest of its page),
+   * so the screen, the PDF and the page count agree. Nothing is written into the document: the space
+   * before each page's first line is a style rule, and the gaps between sheets are drawn over the paper.
+   * In a window too narrow for a whole A4 width the text reflows, and the paper is one long sheet.
+   */
+  const MM = 96 / 25.4;
+  const PAGE_H = 297 * MM;
+  const PAGE_MARGIN_Y = 18 * MM;           // top and bottom margin of the PDF and the print-out
+  const PAGE_TEXT_W = 178 * MM;            // 210 mm less 16 mm on each side
+  const PAGE_BODY = Math.floor(261 * MM);  // text height per page, in whole pixels as html2pdf counts it
+  const SHEET_GAP = 12;                    // canvas between two sheets
+  const SHEET = PAGE_H + SHEET_GAP;
+
+  const pageStyle = document.createElement('style');
+  document.head.appendChild(pageStyle);
+  const printStyle = document.createElement('style');
+  document.head.appendChild(printStyle);
+  const pageLayer = document.createElement('div');
+  pageLayer.className = 'page-layer';
+  pageLayer.setAttribute('aria-hidden', 'true');
+  const pageProbe = document.createElement('div');
+  pageProbe.className = 'page-probe';
+  pageProbe.setAttribute('aria-hidden', 'true');
+  paper.append(pageLayer, pageProbe);
+
+  let pageCount = 0;   // pages of the PDF; 0 while there is no page view
+  let paginateFrame = 0;
+  let sheetsDrawn = '';
+
+  // How much the paper is scaled on screen (the zoom). Measured, so it is right in every browser.
+  function paperScale() {
+    return pageProbe.getBoundingClientRect().height / 100 || 1;
+  }
+
+  // The lines of a document in the order html2pdf visits them: blocks at the top level, list items
+  // (nested ones too) and page breaks. Used for the screen and for the PDF.
+  function collectUnits(root) {
+    const units = [];
+    (function visit(parent) {
+      for (const el of Array.from(parent.children)) {
+        const tag = el.tagName;
+        if (tag === 'UL' || tag === 'OL') { visit(el); continue; }
+        if (tag === 'HR') { if (el.classList.contains('page-break')) units.push({ el, pb: true }); continue; }
+        units.push({ el });
+        if (tag === 'LI') Array.from(el.children).forEach(c => { if (c.tagName === 'UL' || c.tagName === 'OL') visit(c); });
+      }
+    })(root);
+    return units;
+  }
+
+  function cssPath(el) {
+    const parts = [];
+    for (let n = el; n && n !== editor; n = n.parentElement) {
+      parts.unshift(':nth-child(' + (Array.prototype.indexOf.call(n.parentElement.children, n) + 1) + ')');
+    }
+    return '#editor > ' + parts.join(' > ');
+  }
+
+  function schedulePaginate() {
+    if (!paginateFrame) paginateFrame = requestAnimationFrame(paginate);
+  }
+
+  function paginate() {
+    paginateFrame = 0;
+    pageStyle.textContent = ''; // measure the text as it flows without breaks (the paper keeps its height)
+    const scale = paperScale();
+    const box = editor.getBoundingClientRect();
+    const on = Math.abs(box.width / scale - PAGE_TEXT_W) < 2;
+    paper.classList.toggle('paged', on);
+    placeOutline();
+    if (!on) {
+      if (sheetsDrawn) { pageLayer.textContent = ''; sheetsDrawn = ''; }
+      paper.style.minHeight = '';
+      setPageCount(0);
+      return;
+    }
+    const rules = [];
+    let pdfShift = 0;   // space html2pdf puts before the lines so far
+    let screenOnly = 0; // height of page breaks on screen (in the PDF they have none)
+    let added = 0;      // space added on screen so far
+    let end = 0;        // where the text ends in the PDF
+    for (const u of collectUnits(editor)) {
+      const r = u.el.getBoundingClientRect();
+      const top0 = (r.top - box.top) / scale;
+      const bottom0 = (r.bottom - box.top) / scale;
+      let top = top0 - screenOnly + pdfShift;
+      let bottom = u.pb ? top : bottom0 - screenOnly + pdfShift;
+      // A line cut by the end of a page moves to the next page (a line taller than a page cannot).
+      if (!u.pb && Math.floor(top / PAGE_BODY) !== Math.floor(bottom / PAGE_BODY) && bottom - top <= PAGE_BODY) {
+        const pad = PAGE_BODY - top % PAGE_BODY;
+        pdfShift += pad;
+        top += pad;
+        bottom += pad;
+      }
+      const page = Math.floor(top / PAGE_BODY + 1e-6);
+      const want = page * SHEET + (top - page * PAGE_BODY);
+      const now = top0 + added;
+      if (Math.abs(want - now) > 0.25) {
+        rules.push(cssPath(u.el) + ' { margin-top: ' + (want - now).toFixed(2) + 'px !important; }');
+        added += want - now;
+      }
+      if (u.pb) {
+        // After a page break the rest of its page stays empty.
+        screenOnly += bottom0 - top0;
+        const pad = PAGE_BODY - bottom % PAGE_BODY;
+        pdfShift += pad;
+        bottom += pad;
+      }
+      end = Math.max(end, bottom);
+    }
+    const pages = Math.max(1, Math.floor((end - 0.5) / PAGE_BODY) + 1);
+    pageStyle.textContent = rules.length ? '@media screen {\n' + rules.join('\n') + '\n}' : '';
+    paper.style.minHeight = (pages * SHEET - SHEET_GAP).toFixed(2) + 'px';
+    drawSheets(pages);
+    setPageCount(pages);
+  }
+
+  // The canvas between the sheets, and the page numbers at the foot of each sheet.
+  function drawSheets(pages) {
+    const numbers = settings.pageNumbers !== false;
+    let html = '';
+    for (let n = 0; n < pages; n++) {
+      if (n) html += '<div class="sheet-gap" style="top:' + (n * SHEET - SHEET_GAP).toFixed(2) + 'px"></div>';
+      if (numbers) html += '<div class="page-number" style="top:' + (n * SHEET + PAGE_H - PAGE_MARGIN_Y / 2).toFixed(2) + 'px">' + (n + 1) + ' / ' + pages + '</div>';
+    }
+    if (html !== sheetsDrawn) { pageLayer.innerHTML = html; sheetsDrawn = html; }
+  }
+
+  function setPageCount(n) {
+    if (n === pageCount) return;
+    pageCount = n;
+    updateStats();
+  }
+
+  new ResizeObserver(schedulePaginate).observe(editor);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedulePaginate);
+
+  // Page numbers in the print-out (browsers that support page margin boxes) follow the setting too.
+  function applyPageNumbers() {
+    printStyle.textContent = settings.pageNumbers !== false
+      ? '@media print { @page { @bottom-center { content: counter(page) " / " counter(pages); font-size: 9pt; color: #6e6e6e; } } }'
+      : '';
+    sheetsDrawn = '';
+    schedulePaginate();
+  }
+
+  // Starts a new page at the caret: what follows the caret goes to the next page.
+  function insertPageBreak() {
+    if (mathSession) closeMathEditor({ caret: 'after' });
+    record();
+    const range = getEditorRange();
+    focusEditorAt(range);
+    const topOf = node => { while (node && node.parentNode !== editor) node = node.parentNode; return node; };
+    const line = topOf(range.startContainer);
+    const hr = document.createElement('hr');
+    hr.className = 'page-break';
+    const breakAfter = block => {
+      // The break goes after the block, with a new line to write on.
+      const next = document.createElement('div');
+      next.innerHTML = '<br>';
+      editor.insertBefore(hr, block ? block.nextSibling : null);
+      editor.insertBefore(next, hr.nextSibling);
+      placeCaret(next, 'inside');
+    };
+    if (!line || line.nodeType !== 1 || /^(UL|OL|HR)$/.test(line.tagName)) {
+      breakAfter(line); // in a list, or between blocks
+    } else {
+      const head = document.createRange();
+      head.setStart(line, 0);
+      head.setEnd(range.startContainer, range.startOffset);
+      const atStart = range.collapsed && !head.toString() && !head.cloneContents().querySelector('img');
+      const hasText = line.textContent.trim() || line.querySelector('img');
+      if (atStart && hasText) {
+        // At the start of a line: the whole line moves to the next page.
+        editor.insertBefore(hr, line);
+      } else {
+        const count = editor.children.length;
+        document.execCommand('insertParagraph');
+        const sel = window.getSelection();
+        const after = sel.rangeCount ? topOf(sel.getRangeAt(0).startContainer) : null;
+        // The line was split: the break goes before the part after the caret.
+        if (editor.children.length > count && after && after.parentNode === editor) editor.insertBefore(hr, after);
+        else breakAfter(line);
+      }
+    }
+    contentChanged();
+  }
+
+  /* ================= headings, lists, font size, zoom ================= */
+
+  const styleSelect = $('#style-select');
+  const fontInput = $('#font-size');
+  const zoomSelect = $('#zoom-select');
+  const ulButton = $('#btn-ul');
+  const olButton = $('#btn-ol');
+  const ZOOMS = [0.5, 0.75, 0.9, 1, 1.25, 1.5, 2];
+  const MIN_SIZE = 6;
+  const MAX_SIZE = 72;
+  let pendingSize = 0;   // a size picked with nothing selected: it is for the text typed next
+  let pendingCaret = null;
+
+  function caretElement(atEnd) {
+    const r = getEditorRange();
+    let node = atEnd ? r.endContainer : r.startContainer;
+    const offset = atEnd ? r.endOffset : r.startOffset;
+    if (node.nodeType === 1 && node.childNodes.length) node = node.childNodes[Math.min(offset, node.childNodes.length - 1)];
+    return node.nodeType === 3 ? node.parentElement : node;
+  }
+
+  function closestInEditor(el, selector) {
+    const found = el && el.closest ? el.closest(selector) : null;
+    return found && editor.contains(found) && found !== editor ? found : null;
+  }
+
+  function caretListItem() {
+    return closestInEditor(caretElement(false), 'li');
+  }
+
+  // The size of the text at an element, in points (the editor's normal text is 12 pt; zoom aside).
+  function sizeOf(el) {
+    const px = parseFloat(getComputedStyle(el).fontSize);
+    const base = parseFloat(getComputedStyle(editor).fontSize) || 16;
+    return Math.round(px / base * 12 * 2) / 2;
+  }
+
+  function formatSize(pt) {
+    return lang === 'fi' ? String(pt).replace('.', ',') : String(pt);
+  }
+
+  function caretKey() {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return null;
+    const r = sel.getRangeAt(0);
+    return r.collapsed ? { node: r.startContainer, offset: r.startOffset } : null;
+  }
+
+  // The style box, the list buttons and the size follow the caret, as in Docs.
+  function updateFormatState() {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return;
+    const r = sel.getRangeAt(0);
+    if (!editor.contains(r.startContainer) || inMathEditor(r.startContainer)) return;
+    const el = caretElement(false);
+    const head = closestInEditor(el, 'h1, h2, h3, h4, h5, h6');
+    styleSelect.value = head ? 'h' + Math.min(3, Number(head.tagName[1])) : 'p';
+    const li = closestInEditor(el, 'li');
+    const kind = li && li.parentElement ? li.parentElement.tagName : '';
+    ulButton.setAttribute('aria-pressed', String(kind === 'UL'));
+    olButton.setAttribute('aria-pressed', String(kind === 'OL'));
+    if (document.activeElement !== fontInput) {
+      const a = sizeOf(el);
+      const b = r.collapsed ? a : sizeOf(caretElement(true));
+      fontInput.value = pendingSize && r.collapsed ? formatSize(pendingSize) : a === b ? formatSize(a) : '';
+    }
+  }
+
+  let formatFrame = 0;
+  document.addEventListener('selectionchange', () => {
+    if (pendingSize) {
+      const k = caretKey();
+      if (!k || !pendingCaret || k.node !== pendingCaret.node || k.offset !== pendingCaret.offset) pendingSize = 0;
+    }
+    if (!formatFrame) formatFrame = requestAnimationFrame(() => { formatFrame = 0; updateFormatState(); });
+  });
+
+  // Chrome puts a new list (or heading) inside the line it was made from: <div><ul>…</ul></div>.
+  // The line is taken away again, so every list item and heading is a line of its own.
+  function liftBlocks() {
+    const sel = window.getSelection();
+    const r = sel.rangeCount ? sel.getRangeAt(0) : null;
+    const saved = r && editor.contains(r.startContainer) ? [r.startContainer, r.startOffset, r.endContainer, r.endOffset] : null;
+    let changed = false;
+    Array.from(editor.children).forEach(div => {
+      if (div.tagName !== 'DIV' || div.classList.contains('math-editor')) return;
+      const kids = Array.from(div.childNodes).filter(n => !(n.nodeType === 3 && !n.data.trim()) && !(n.nodeType === 1 && n.tagName === 'BR'));
+      if (!kids.length || !kids.every(n => n.nodeType === 1 && /^(UL|OL|H[1-6]|HR)$/.test(n.tagName))) return;
+      kids.forEach(k => editor.insertBefore(k, div));
+      div.remove();
+      changed = true;
+    });
+    if (changed && saved && editor.contains(saved[0]) && editor.contains(saved[2])) {
+      try {
+        const nr = document.createRange();
+        nr.setStart(saved[0], saved[1]);
+        nr.setEnd(saved[2], saved[3]);
+        sel.removeAllRanges();
+        sel.addRange(nr);
+      } catch (e) { /* the caret stays where the browser put it */ }
+    }
+    return changed;
+  }
+
+  function applyBlockStyle(value) {
+    if (mathSession) closeMathEditor({ caret: 'after' });
+    focusEditorAt(getEditorRange());
+    // A heading is not a list item: the line leaves its list first.
+    const li = caretListItem();
+    if (value !== 'p' && li) document.execCommand(li.parentElement.tagName === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
+    document.execCommand('formatBlock', false, value === 'p' ? 'div' : value);
+    liftBlocks();
+    contentChanged();
+    updateFormatState();
+  }
+
+  function toggleList(kind) {
+    if (mathSession) closeMathEditor({ caret: 'after' });
+    focusEditorAt(getEditorRange());
+    if (closestInEditor(caretElement(false), 'h1, h2, h3, h4, h5, h6')) document.execCommand('formatBlock', false, 'div');
+    document.execCommand(kind === 'ol' ? 'insertOrderedList' : 'insertUnorderedList');
+    liftBlocks();
+    contentChanged();
+    updateFormatState();
+  }
+
+  // execCommand('fontSize') only knows the old HTML sizes 1–7, so it marks the text with size 7,
+  // and the mark becomes the size in points here.
+  function adoptFontSize(pt) {
+    let found = false;
+    $$('font[size="7"], [style*="xxx-large"]', editor).forEach(el => {
+      el.removeAttribute('size');
+      el.style.fontSize = pt + 'pt';
+      // Sizes set earlier inside it would hide the new one.
+      $$('[style*="font-size"]', el).forEach(inner => {
+        inner.style.removeProperty('font-size');
+        if (!inner.getAttribute('style')) inner.removeAttribute('style');
+      });
+      found = true;
+    });
+    return found;
+  }
+
+  function applyFontSize(pt) {
+    if (!(pt > 0)) return;
+    pt = Math.round(Math.min(MAX_SIZE, Math.max(MIN_SIZE, pt)) * 2) / 2;
+    if (mathSession) closeMathEditor({ caret: 'after' });
+    const range = getEditorRange();
+    focusEditorAt(range);
+    document.execCommand('styleWithCSS', false, false);
+    document.execCommand('fontSize', false, '7');
+    adoptFontSize(pt);
+    pendingSize = range.collapsed ? pt : 0;
+    pendingCaret = range.collapsed ? caretKey() : null;
+    fontInput.value = formatSize(pt);
+    contentChanged();
+  }
+
+  function stepFontSize(delta) {
+    const current = parseFloat(fontInput.value.replace(',', '.')) || sizeOf(caretElement(false));
+    applyFontSize(Math.floor(current) + (delta > 0 ? 1 : (current % 1 ? 0 : -1)));
+  }
+
+  styleSelect.addEventListener('change', () => applyBlockStyle(styleSelect.value));
+  ulButton.addEventListener('click', () => toggleList('ul'));
+  olButton.addEventListener('click', () => toggleList('ol'));
+  $('#btn-pagebreak').addEventListener('click', insertPageBreak);
+  $('#font-smaller').addEventListener('click', () => stepFontSize(-1));
+  $('#font-bigger').addEventListener('click', () => stepFontSize(1));
+  fontInput.addEventListener('focus', () => setTimeout(() => fontInput.select(), 0));
+  fontInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const pt = parseFloat(fontInput.value.replace(',', '.'));
+      if (pt > 0) applyFontSize(pt);
+      else { focusEditorAt(getEditorRange()); updateFormatState(); }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      focusEditorAt(getEditorRange());
+      updateFormatState();
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      stepFontSize(e.key === 'ArrowUp' ? 1 : -1);
+    }
+  });
+  fontInput.addEventListener('blur', () => setTimeout(updateFormatState, 0));
+
+  ZOOMS.forEach(z => {
+    const o = document.createElement('option');
+    o.value = String(z);
+    o.textContent = Math.round(z * 100) + '%';
+    zoomSelect.appendChild(o);
+  });
+
+  // A whole A4 sheet when there is room for one (at 100 %, or at the zoom when it is smaller);
+  // otherwise the text follows the width of the window and the paper is one long sheet.
+  const paperScroll = $('.paper-scroll');
+  let paperRoom = -1;
+  function fitPaper() {
+    const cs = getComputedStyle(paperScroll);
+    const room = paperScroll.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const z = Number(paper.style.zoom) || 1;
+    paper.classList.toggle('a4', room >= 210 * MM * Math.min(z, 1) - 2);
+  }
+  // Only the room changes here; when the text gets another width, the editor's own observer
+  // lays out the pages again. So a page that just moves over (the split view) costs nothing.
+  new ResizeObserver(() => {
+    if (paperScroll.clientWidth === paperRoom) return;
+    paperRoom = paperScroll.clientWidth;
+    fitPaper();
+    placeOutline();
+  }).observe(paperScroll);
+
+  function applyZoom() {
+    let z = Number(settings.zoom) || 1;
+    if (ZOOMS.indexOf(z) < 0) z = 1;
+    zoomSelect.value = String(z);
+    paper.style.zoom = z === 1 ? '' : String(z);
+    fitPaper();
+    schedulePaginate();
+    if (typeof placeResizer === 'function' && !resizer.hidden) placeResizer();
+  }
+
+  zoomSelect.addEventListener('change', () => {
+    settings.zoom = Number(zoomSelect.value);
+    saveSettings();
+    applyZoom();
+    focusEditorAt(getEditorRange());
+  });
+
+  /* ================= outline ================= */
+
+  const outlineEl = $('#outline');
+  const outlineList = $('#outline-list');
+  const outlineButton = $('#btn-outline');
+  const dock = $('.toolbar-dock');
+  let outlineFrame = 0;
+
+  // The sticky toolbar's height, so the outline and headings scrolled to stay below it.
+  new ResizeObserver(() => {
+    document.documentElement.style.setProperty('--dock-h', dock.offsetHeight + 'px');
+  }).observe(dock);
+
+  function headingText(h) {
+    const clone = h.cloneNode(true);
+    $$('.math-editor', clone).forEach(w => w.remove());
+    $$('img.math', clone).forEach(img => img.replaceWith(' ' + (img.dataset.latex || img.alt || '') + ' '));
+    return clone.textContent.replace(/\s+/g, ' ').trim();
+  }
+
+  function scheduleOutline() {
+    if (!outlineFrame && !outlineEl.hidden) outlineFrame = requestAnimationFrame(buildOutline);
+  }
+
+  function buildOutline() {
+    outlineFrame = 0;
+    if (outlineEl.hidden) return;
+    const heads = $$('h1, h2, h3, h4, h5, h6', editor);
+    outlineList.textContent = '';
+    heads.forEach(h => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'outline-item';
+      b.dataset.level = String(Math.min(3, Number(h.tagName[1])));
+      const text = headingText(h);
+      b.textContent = text || t('outlineBlank');
+      b.classList.toggle('blank', !text);
+      b.title = text;
+      b.addEventListener('click', () => goToHeading(h));
+      b.heading = h;
+      outlineList.appendChild(b);
+    });
+    $('#outline-empty').hidden = heads.length > 0;
+    markCurrentHeading();
+  }
+
+  function goToHeading(h) {
+    if (!editor.contains(h)) return;
+    if (mathSession) closeMathEditor({ caret: false });
+    const r = document.createRange();
+    r.selectNodeContents(h);
+    r.collapse(true);
+    focusEditorAt(r);
+    h.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    if (outlineEl.classList.contains('floating') && window.innerWidth <= 760) setOutline(false, false);
+  }
+
+  // The heading of the part being read is marked in the outline.
+  function markCurrentHeading() {
+    const items = Array.from(outlineList.children);
+    if (!items.length) return;
+    const limit = dock.getBoundingClientRect().bottom + 48;
+    let current = items[0];
+    for (const b of items) {
+      if (b.heading.getBoundingClientRect().top <= limit) current = b;
+      else break;
+    }
+    items.forEach(b => b.setAttribute('aria-current', String(b === current)));
+  }
+
+  let outlineScrollFrame = 0;
+  window.addEventListener('scroll', () => {
+    if (outlineEl.hidden || outlineScrollFrame) return;
+    outlineScrollFrame = requestAnimationFrame(() => { outlineScrollFrame = 0; markCurrentHeading(); });
+  }, { passive: true });
+
+  // Beside the page when there is room, otherwise floating over its left edge.
+  function placeOutline() {
+    if (outlineEl.hidden) return;
+    const free = paper.getBoundingClientRect().left - $('.workspace').getBoundingClientRect().left;
+    outlineEl.classList.toggle('floating', free < 236);
+  }
+  window.addEventListener('resize', placeOutline);
+
+  function setOutline(open, remember = true) {
+    if (remember) {
+      settings.outline = !!open;
+      saveSettings();
+    }
+    outlineEl.hidden = !open;
+    outlineButton.setAttribute('aria-pressed', String(!!open));
+    if (open) { buildOutline(); placeOutline(); }
+  }
+
+  outlineButton.addEventListener('click', () => setOutline(outlineEl.hidden));
+  $('#outline-close').addEventListener('click', () => setOutline(false));
+
+  /* ================= split view: MAFY tables ================= */
+
+  /*
+   * mafytaulukot.fi beside the page, hanging from the toolbar (on a phone: a sheet over the lower
+   * half of the screen). The site is loaded only when the split view is first opened. In its frame
+   * it cannot take over this page, and it gets no address of ours.
+   *
+   * It moves on springs: a panel that is sliding in or out can be sent back at any moment from
+   * where it is, and when a drag ends the motion goes on at the speed of the hand that let go.
+   */
+  const MAFY_URL = 'https://mafytaulukot.fi/';
+  const SIDE_DEFAULT = 440;
+  const SIDE_MIN = 300;
+  const sidePanel = $('#side-panel');
+  const sideHead = $('.side-head', sidePanel);
+  const sideBody = $('#side-body');
+  const sideStatus = $('#side-status');
+  const sideResizer = $('#side-resizer');
+  const mafyButton = $('#btn-mafy');
+  const phoneLayout = window.matchMedia('(max-width: 760px)');
+  const lessMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let sideFrame = null;
+  let sideStatusKey = '';
+  let sideFade = null;
+
+  /*
+   * A spring set the way Apple describes one: response (in seconds: how soon it gets there) and
+   * damping (1: it settles without overshooting). Given a new target it starts from where it is,
+   * at the speed it has, so the motion never jumps.
+   */
+  function makeSpring(apply, { response = 0.35, damping = 1 } = {}) {
+    const stiffness = (2 * Math.PI / response) ** 2;
+    const friction = 4 * Math.PI * damping / response;
+    let x = 0, v = 0, goal = 0, frame = 0, last = 0, then = null;
+    function step(now) {
+      const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+      last = now;
+      const n = Math.max(1, Math.ceil(dt / 0.004));
+      for (let i = 0; i < n; i++) {
+        v += (-stiffness * (x - goal) - friction * v) * dt / n;
+        x += v * dt / n;
+      }
+      if (Math.abs(x - goal) < 0.25 && Math.abs(v) < 5) {
+        x = goal;
+        v = 0;
+        frame = 0;
+        apply(x);
+        const done = then;
+        then = null;
+        if (done) done();
+        return;
+      }
+      apply(x);
+      frame = requestAnimationFrame(step);
+    }
+    return {
+      get value() { return x; },
+      get target() { return goal; },
+      // Put it somewhere without motion: a finger moves it, or motion is turned down.
+      set(value) {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        then = null;
+        x = goal = value;
+        v = 0;
+        apply(x);
+      },
+      // Keep the speed but continue from another place (the page jumped under it in the layout).
+      shift(value) { x = value; apply(x); },
+      to(target, opts = {}) {
+        goal = target;
+        if (opts.velocity !== undefined) v = opts.velocity;
+        then = opts.then || null;
+        if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); }
+      },
+    };
+  }
+
+  // Where a throw would come to rest, as a scroll view decelerates (Apple's projection).
+  function project(velocity, rate = 0.99) {
+    return velocity / 1000 * rate / (1 - rate);
+  }
+
+  // Past a limit the panel still follows, but less and less: it gives, it does not stop dead.
+  function rubberband(over, size) {
+    return over * size * 0.55 / (size + 0.55 * over);
+  }
+
+  // The speed of a drag over its last tenth of a second (per second).
+  function makeTracker() {
+    const pts = [];
+    return {
+      add(t, value) {
+        pts.push({ t, value });
+        while (pts.length > 2 && t - pts[0].t > 100) pts.shift();
+      },
+      speed(now) {
+        if (pts.length < 2) return 0;
+        const a = pts[0], b = pts[pts.length - 1];
+        if (now - b.t > 60 || b.t === a.t) return 0; // the hand had stopped before letting go
+        return (b.value - a.value) / (b.t - a.t) * 1000;
+      },
+    };
+  }
+
+  function sideMax() {
+    return Math.max(SIDE_MIN, window.innerWidth - 360);
+  }
+
+  function sideWidth() {
+    const w = Number(settings.sideWidth) || SIDE_DEFAULT;
+    return Math.round(Math.max(SIDE_MIN, Math.min(w, sideMax())));
+  }
+
+  function setSideWidthPx(w) {
+    document.documentElement.style.setProperty('--side-w', w.toFixed(1) + 'px');
+    sideResizer.setAttribute('aria-valuenow', String(Math.round(w)));
+  }
+
+  const widthMotion = makeSpring(setSideWidthPx, { response: 0.3 });
+
+  /*
+   * While the width changes, the site keeps its layout under a frosted cover, as apps do in split
+   * view on an iPad: laying a whole website out again on every frame makes the motion stutter (the
+   * first time it gets wider it can take a second). It takes the new width once, when the motion ends.
+   */
+  let siteFrozen = false;
+  function freezeSite() {
+    if (siteFrozen) return;
+    siteFrozen = true;
+    if (sideFrame) sideFrame.style.width = sideFrame.offsetWidth + 'px';
+    sideBody.classList.add('frozen');
+  }
+  function thawSite() {
+    if (!siteFrozen) return;
+    siteFrozen = false;
+    if (sideFrame) sideFrame.style.width = '';
+    // The cover lifts once the site has drawn itself at the new width.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!siteFrozen) sideBody.classList.remove('frozen');
+    }));
+  }
+  function settleWidth() {
+    thawSite();
+    placeOutline();
+  }
+  // Every change of width that moves on a spring goes through here.
+  function springWidth(target, velocity) {
+    if (lessMotion.matches) { widthMotion.set(target); settleWidth(); return; }
+    freezeSite();
+    widthMotion.to(target, { velocity, then: settleWidth });
+  }
+
+  function applySideWidth() {
+    sideResizer.setAttribute('aria-valuemin', String(SIDE_MIN));
+    sideResizer.setAttribute('aria-valuemax', String(sideMax()));
+    widthMotion.set(sideWidth());
+    thawSite();
+  }
+
+  // The panel slides out to the right (on a phone: down) by this much.
+  const sideShift = makeSpring(x => {
+    sidePanel.style.transform = x ? (phoneLayout.matches ? 'translateY(' : 'translateX(') + x.toFixed(2) + 'px)' : '';
+  }, { response: 0.36 });
+
+  function sideDistance() {
+    return phoneLayout.matches ? sidePanel.offsetHeight : sidePanel.offsetWidth + 8;
+  }
+
+  // When the panel comes or goes the page moves over: it glides there from where it was.
+  const paperShift = makeSpring(x => {
+    paperScroll.style.transform = x ? 'translateX(' + x.toFixed(2) + 'px)' : '';
+    if (!resizer.hidden) placeResizer();
+  }, { response: 0.4 });
+
+  function paperCenter() {
+    const r = paper.getBoundingClientRect();
+    return r.left + r.width / 2;
+  }
+
+  // While the title bar is in view the panel reaches past the bottom of the window; the site's
+  // frame stops at the window's edge. Set as the page scrolls (the panel itself needs no help).
+  let sideLift = -1;
+  function placeSide() {
+    if (sidePanel.hidden) return;
+    const lift = Math.max(0, Math.round(dock.getBoundingClientRect().top));
+    if (lift === sideLift) return;
+    sideLift = lift;
+    sidePanel.style.setProperty('--side-lift', lift + 'px');
+  }
+
+  function showSideStatus(key) {
+    sideStatusKey = key;
+    sideStatus.textContent = key ? t(key) : '';
+    sideStatus.hidden = !key;
+  }
+
+  function loadSideFrame() {
+    if (sideFrame) return;
+    if (navigator.onLine === false) { showSideStatus('sideOffline'); return; }
+    showSideStatus('sideLoading');
+    sideFrame = document.createElement('iframe');
+    sideFrame.title = 'MAFY-taulukot';
+    sideFrame.referrerPolicy = 'no-referrer';
+    // Everything the site needs, but it cannot navigate this page away from the document.
+    sideFrame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox');
+    sideFrame.setAttribute('allow', 'clipboard-write');
+    sideFrame.addEventListener('load', () => {
+      showSideStatus('');
+      sideFrame.classList.add('ready');
+    });
+    sideFrame.src = MAFY_URL;
+    sideBody.appendChild(sideFrame);
+  }
+
+  /*
+   * Opens or closes the split view. velocity: the speed of the hand that threw or let go of the
+   * panel (px per second, in the direction it closes), so the slide carries on from it.
+   */
+  function setSide(open, { remember = true, animate = true, velocity } = {}) {
+    open = !!open;
+    if (remember) {
+      settings.side = open;
+      saveSettings();
+    }
+    mafyButton.setAttribute('aria-pressed', String(open));
+    const wasHidden = sidePanel.hidden;
+    const wasSplit = document.body.classList.contains('split');
+    const glide = animate && !lessMotion.matches;
+    const before = paperCenter();
+    if (open) {
+      if (wasHidden) applySideWidth();
+      sidePanel.hidden = false;
+      sideLift = -1;
+      placeSide();
+      loadSideFrame();
+    }
+    document.body.classList.toggle('split', open);
+
+    if (sideFade) { sideFade.cancel(); sideFade = null; }
+    if (glide) {
+      if (open && wasHidden) sideShift.set(sideDistance());
+      sideShift.to(open ? 0 : sideDistance(), {
+        velocity,
+        then: open ? null : () => { sidePanel.hidden = true; sideShift.set(0); thawSite(); },
+      });
+      if (open !== wasSplit) {
+        // The page keeps its place on screen for now and glides to the new one.
+        paperShift.shift(paperShift.value + before - paperCenter());
+        paperShift.to(0, { then: placeOutline });
+      }
+    } else {
+      // Less motion: no sliding, a short fade (from wherever a finger left the sheet).
+      paperShift.set(0);
+      if (animate && !open && !wasHidden) {
+        sideFade = sidePanel.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: 'ease-in', fill: 'forwards' });
+        const fade = sideFade;
+        fade.onfinish = () => {
+          sidePanel.hidden = true;
+          sideShift.set(0);
+          thawSite();
+          fade.cancel();
+          if (sideFade === fade) sideFade = null;
+        };
+      } else {
+        sideShift.set(0);
+        sidePanel.hidden = !open;
+        if (animate && open && wasHidden) {
+          sideFade = sidePanel.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+        }
+      }
+      placeOutline();
+    }
+    if (!resizer.hidden) requestAnimationFrame(placeResizer);
+  }
+
+  mafyButton.addEventListener('click', () => setSide(sideShift.target !== 0 || sidePanel.hidden));
+  $('#side-close').addEventListener('click', () => setSide(false));
+  $('#side-home').addEventListener('click', () => {
+    if (!sideFrame) { loadSideFrame(); return; }
+    sideFrame.src = MAFY_URL;
+  });
+  window.addEventListener('online', () => {
+    if (!sidePanel.hidden && !sideFrame) loadSideFrame();
+  });
+
+  window.addEventListener('scroll', placeSide, { passive: true });
+  window.addEventListener('resize', () => {
+    if (sidePanel.hidden) return;
+    applySideWidth();
+    placeSide();
+  });
+  new ResizeObserver(() => { sideLift = -1; placeSide(); }).observe(dock);
+
+  /*
+   * The grip left of the panel: the width follows the hand one to one. Past the narrowest or the
+   * widest it gives a little and springs back; thrown (or pulled far) to the right, the tables close.
+   * A double click gives the usual width.
+   */
+  let sideDrag = null;
+  sideResizer.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || sideShift.target !== 0) return;
+    e.preventDefault();
+    sideResizer.setPointerCapture(e.pointerId);
+    const w = sidePanel.offsetWidth;
+    widthMotion.set(w); // caught in mid-motion: it stays where it is
+    sideDrag = { x: e.clientX, w, from: sideWidth(), finger: makeTracker(), width: makeTracker(), raw: w, moved: false };
+    sideDrag.finger.add(e.timeStamp, e.clientX);
+    sideDrag.width.add(e.timeStamp, w);
+    document.body.classList.add('resizing-side');
+  });
+  sideResizer.addEventListener('pointermove', e => {
+    if (!sideDrag) return;
+    const raw = sideDrag.w + sideDrag.x - e.clientX;
+    // A press alone (the first half of a double click) leaves the site uncovered.
+    if (!sideDrag.moved) {
+      if (Math.abs(raw - sideDrag.w) < 3) return;
+      sideDrag.moved = true;
+      freezeSite();
+    }
+    const lo = SIDE_MIN, hi = sideMax();
+    let w = raw;
+    if (raw < lo) w = lo - rubberband(lo - raw, lo);
+    else if (raw > hi) w = hi + rubberband(raw - hi, hi);
+    sideDrag.raw = raw;
+    sideDrag.finger.add(e.timeStamp, e.clientX);
+    sideDrag.width.add(e.timeStamp, w);
+    widthMotion.set(w);
+  });
+  const endSideDrag = e => {
+    if (!sideDrag) return;
+    const drag = sideDrag;
+    sideDrag = null;
+    document.body.classList.remove('resizing-side');
+    const fingerSpeed = drag.finger.speed(e.timeStamp); // to the right: closing
+    if (e.type === 'pointerup' && drag.raw - project(fingerSpeed) < SIDE_MIN - 160) {
+      // Thrown away: it slides out at the speed it was thrown, and opens again at its old width.
+      settings.sideWidth = drag.from;
+      setSide(false, { velocity: Math.max(0, fingerSpeed) });
+      return;
+    }
+    if (!drag.moved) {
+      // Caught in mid-motion and let go again: it settles where it was stopped.
+      if (siteFrozen) springWidth(Math.max(SIDE_MIN, Math.min(widthMotion.value, sideMax())));
+      return;
+    }
+    const target = Math.max(SIDE_MIN, Math.min(widthMotion.value, sideMax()));
+    settings.sideWidth = Math.round(target);
+    saveSettings();
+    springWidth(target, drag.width.speed(e.timeStamp));
+  };
+  sideResizer.addEventListener('pointerup', endSideDrag);
+  sideResizer.addEventListener('pointercancel', endSideDrag);
+  sideResizer.addEventListener('dblclick', () => {
+    settings.sideWidth = SIDE_DEFAULT;
+    saveSettings();
+    springWidth(sideWidth());
+  });
+  sideResizer.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    settings.sideWidth = widthMotion.target + (e.key === 'ArrowLeft' ? 24 : -24);
+    settings.sideWidth = sideWidth();
+    saveSettings();
+    springWidth(settings.sideWidth);
+  });
+
+  // On a phone: the sheet's top bar follows the finger down; let go low enough or fast enough
+  // and the sheet goes away, otherwise it springs back up.
+  let sheetDrag = null;
+  sideHead.addEventListener('pointerdown', e => {
+    if (!phoneLayout.matches || e.button !== 0 || e.target.closest('button, a')) return;
+    sideHead.setPointerCapture(e.pointerId);
+    const from = sideShift.value;
+    sideShift.set(from); // caught in mid-motion
+    sheetDrag = { y: e.clientY, from, size: sidePanel.offsetHeight, speed: makeTracker() };
+    sheetDrag.speed.add(e.timeStamp, from);
+    document.body.classList.add('dragging-sheet');
+  });
+  sideHead.addEventListener('pointermove', e => {
+    if (!sheetDrag) return;
+    const d = sheetDrag.from + e.clientY - sheetDrag.y;
+    // Upwards it is already as high as it goes: it gives a little, and less the further it is pulled.
+    const y = d >= 0 ? d : -rubberband(-d, sheetDrag.size / 4);
+    sheetDrag.speed.add(e.timeStamp, y);
+    sideShift.set(y);
+  });
+  const endSheetDrag = e => {
+    if (!sheetDrag) return;
+    const drag = sheetDrag;
+    sheetDrag = null;
+    document.body.classList.remove('dragging-sheet');
+    const speed = drag.speed.speed(e.timeStamp);
+    const away = sideShift.value + project(speed) > drag.size / 2;
+    setSide(!away, { velocity: speed });
+  };
+  sideHead.addEventListener('pointerup', endSheetDrag);
+  sideHead.addEventListener('pointercancel', endSheetDrag);
 
   /* ================= graphs & drawings ================= */
 
@@ -1306,14 +2281,16 @@
     if (mathSession) closeMathEditor({ caret: false });
     record();
     try { resizer.setPointerCapture(e.pointerId); } catch (err) { /* the drag still works while over the handle */ }
-    resizeDrag = { x: e.clientX, w: resizeTarget.getBoundingClientRect().width, moved: false };
+    // Widths are kept in the page's own pixels; the zoom only changes how big they look.
+    const scale = paperScale();
+    resizeDrag = { x: e.clientX, w: resizeTarget.getBoundingClientRect().width / scale, scale, moved: false };
     resizer.classList.add('dragging');
     document.body.classList.add('resizing-picture');
   });
   resizer.addEventListener('pointermove', e => {
     if (!resizeDrag || !resizeTarget) return;
-    const max = editor.clientWidth || 2000;
-    const w = Math.round(Math.max(MIN_PICTURE, Math.min(max, resizeDrag.w + e.clientX - resizeDrag.x)));
+    const max = editor.getBoundingClientRect().width / resizeDrag.scale || 2000;
+    const w = Math.round(Math.max(MIN_PICTURE, Math.min(max, resizeDrag.w + (e.clientX - resizeDrag.x) / resizeDrag.scale)));
     if (Math.abs(e.clientX - resizeDrag.x) > 2) resizeDrag.moved = true;
     resizeTarget.setAttribute('width', String(w));
     placeResizer();
@@ -1371,11 +2348,17 @@
   editor.addEventListener('copy', e => onCopy(e, false));
   editor.addEventListener('cut', e => onCopy(e, true));
 
+  // A font size other than the normal 12 pt.
+  function withSize(html, size) {
+    const pt = Number(size);
+    return pt >= MIN_SIZE && pt <= MAX_SIZE && pt !== 12 ? '<span style="font-size: ' + pt + 'pt">' + html + '</span>' : html;
+  }
+
   function tokensToHtml(tokens) {
     return tokens.map(tok => {
       if (tok.type === 'math') {
         const l = escapeHtml(tok.latex);
-        return '<img class="math" data-latex="' + l + '" alt="' + l + '">';
+        return withSize('<img class="math" data-latex="' + l + '" alt="' + l + '">', tok.s);
       }
       if (tok.type === 'image') {
         const kind = tok.plot ? 'plot' : tok.drawing ? 'drawing' : tok.fit ? 'fit' : '';
@@ -1387,7 +2370,7 @@
       if (tok.u) html = '<u>' + html + '</u>';
       if (tok.i) html = '<i>' + html + '</i>';
       if (tok.b) html = '<b>' + html + '</b>';
-      return html;
+      return withSize(html, tok.s);
     }).join('');
   }
 
@@ -1448,18 +2431,36 @@
     if (e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0) e.preventDefault();
   });
   editor.addEventListener('drop', e => {
-    const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(f => /^image\//.test(f.type));
+    const dropped = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+    // A measurement file opens the data window with its numbers in the table.
+    const data = dropped.find(f => /\.(cmbl|gambl|qmbl|xmbl|ods|csv|tsv)$/i.test(f.name));
+    if (data && settings.fit !== false) {
+      e.preventDefault();
+      const at = dropCaret(e);
+      if (at) selectRange(at); // the chart goes where the file was dropped
+      openFit(null);
+      window.ME_FIT.importFile(data);
+      return;
+    }
+    const files = dropped.filter(f => /^image\//.test(f.type));
     if (!files.length) return;
     e.preventDefault();
+    dropCaret(e);
+    files.forEach(insertImageFile);
+  });
+
+  // What is dropped goes where it was dropped.
+  function dropCaret(e) {
     let range = null;
     if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(e.clientX, e.clientY);
     else if (document.caretPositionFromPoint) {
       const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
       if (pos) { range = document.createRange(); range.setStart(pos.offsetNode, pos.offset); }
     }
-    if (range && editor.contains(range.startContainer)) savedRange = range;
-    files.forEach(insertImageFile);
-  });
+    if (!range || !editor.contains(range.startContainer)) return null;
+    savedRange = range;
+    return range;
+  }
 
   function loadImage(src) {
     return new Promise((resolve, reject) => {
@@ -1691,7 +2692,35 @@
   });
 
   function linesToHtml(lines) {
-    return lines.map(line => '<div>' + (line.length ? tokensToHtml(line) : '<br>') + '</div>').join('') || '<div><br></div>';
+    return wrapLines(lines.map(line => Object.assign({ html: line.length ? tokensToHtml(line) : '' }, window.ME_LATEX.lineMeta(line))));
+  }
+
+  // Editor HTML from lines: [{ html, h, list, depth, pb }]. Nested lists sit inside their parent list,
+  // as the browser makes them when Tab indents an item.
+  function wrapLines(entries) {
+    let out = '';
+    const open = [];
+    const closeTo = n => { while (open.length > n) out += '</' + open.pop() + '>'; };
+    entries.forEach(e => {
+      if (e.list) {
+        const tag = e.list === 'ol' ? 'ol' : 'ul';
+        const d = Math.max(0, Math.min(8, e.depth | 0));
+        closeTo(d + 1);
+        if (open.length === d + 1 && open[d] !== tag) closeTo(d);
+        while (open.length < d + 1) { out += '<' + tag + '>'; open.push(tag); }
+        out += '<li>' + (e.html || '<br>') + '</li>';
+        return;
+      }
+      closeTo(0);
+      if (e.pb) out += '<hr class="page-break">';
+      else if (e.h) {
+        const tag = 'h' + Math.max(1, Math.min(3, e.h | 0));
+        out += '<' + tag + '>' + (e.html || '<br>') + '</' + tag + '>';
+      } else out += '<div>' + (e.html || '<br>') + '</div>';
+    });
+    closeTo(0);
+    if (!out || /<hr class="page-break">$/.test(out)) out += '<div><br></div>';
+    return out;
   }
 
   /* ================= documents ================= */
@@ -2039,14 +3068,32 @@
 
   const canCompress = typeof window.CompressionStream === 'function' && typeof window.DecompressionStream === 'function';
 
+  // A heading, list item or page break says so in a first token { k } (older links simply have none).
+  function shareLine(line, toks) {
+    const meta = window.ME_LATEX.lineMeta(line);
+    if (meta.pb) toks.unshift({ k: 'pb' });
+    else if (meta.list) toks.unshift(meta.depth ? { k: meta.list, d: meta.depth } : { k: meta.list });
+    else if (meta.h) toks.unshift({ k: 'h' + meta.h });
+    return toks;
+  }
+
+  function sharedSize(s) {
+    const pt = Number(s);
+    return pt >= MIN_SIZE && pt <= MAX_SIZE ? pt : undefined;
+  }
+
   async function encodeShare() {
     let skipped = 0;
-    const lines = window.ME_LATEX.docToLines(editor).map(line => line.map(tok => {
+    const lines = window.ME_LATEX.docToLines(editor).map(line => shareLine(line, line.map(tok => {
       if (tok.type === 'text') {
         const f = (tok.b ? 'b' : '') + (tok.i ? 'i' : '') + (tok.u ? 'u' : '');
-        return f ? { x: tok.text, f } : tok.text;
+        if (!f && !tok.s) return tok.text;
+        const o = { x: tok.text };
+        if (f) o.f = f;
+        if (tok.s) o.s = tok.s;
+        return o;
       }
-      if (tok.type === 'math') return { m: tok.latex };
+      if (tok.type === 'math') return tok.s ? { m: tok.latex, s: tok.s } : { m: tok.latex };
       if (tok.type === 'image') {
         try {
           const w = tok.el && tok.el.dataset.resized && /^\d{2,4}$/.test(tok.width || '') ? { w: Number(tok.width) } : {};
@@ -2057,7 +3104,7 @@
         skipped++;
       }
       return null;
-    }).filter(tok => tok !== null));
+    }).filter(tok => tok !== null)));
     const json = JSON.stringify({ v: 1, t: titleInput.value, l: lines });
     const raw = new TextEncoder().encode(json);
     let data = null;
@@ -2092,12 +3139,19 @@
     for (const line of lines) {
       if (!Array.isArray(line)) continue;
       const parts = [];
+      const entry = {};
       for (const tok of line.slice(0, 5000)) {
+        if (tok && typeof tok.k === 'string') {
+          if (tok.k === 'pb') entry.pb = true;
+          else if (tok.k === 'ul' || tok.k === 'ol') { entry.list = tok.k; entry.depth = Math.max(0, Math.min(8, Number(tok.d) | 0)); }
+          else if (/^h[1-3]$/.test(tok.k)) entry.h = Number(tok.k[1]);
+          continue;
+        }
         if (typeof tok === 'string') parts.push(tokensToHtml([{ type: 'text', text: tok }]));
         else if (tok && typeof tok.x === 'string') {
           const f = String(tok.f || '');
-          parts.push(tokensToHtml([{ type: 'text', text: tok.x, b: f.includes('b'), i: f.includes('i'), u: f.includes('u') }]));
-        } else if (tok && typeof tok.m === 'string') parts.push(tokensToHtml([{ type: 'math', latex: tok.m.slice(0, 5000) }]));
+          parts.push(tokensToHtml([{ type: 'text', text: tok.x, b: f.includes('b'), i: f.includes('i'), u: f.includes('u'), s: sharedSize(tok.s) }]));
+        } else if (tok && typeof tok.m === 'string') parts.push(tokensToHtml([{ type: 'math', latex: tok.m.slice(0, 5000), s: sharedSize(tok.s) }]));
         else if (tok && tok.p) {
           const spec = window.ME_PLOT.normalize(tok.p);
           spec.fns = spec.fns.filter(f => f.latex.trim());
@@ -2115,9 +3169,10 @@
           parts.push(figureHtml('fit', spec, res.canvas.toDataURL('image/png'), window.ME_FIT.DISPLAY_WIDTH, tok.w));
         }
       }
-      out.push('<div>' + (parts.join('') || '<br>') + '</div>');
+      entry.html = parts.join('');
+      out.push(entry);
     }
-    return out.join('') || '<div><br></div>';
+    return wrapLines(out);
   }
 
   function shareBaseUrl() {
@@ -2186,47 +3241,37 @@
 
   /* ================= PDF & print ================= */
 
+  // The PDF is made from a copy of the page itself, so lines, headings, lists, sizes and pictures
+  // come out as they are on screen; every line is kept whole across page ends, as the page view shows.
+  // As in Google Docs, the name is the file name and is not printed on the page.
   function buildPrintable() {
-    const lines = window.ME_LATEX.docToLines(editor);
     const page = document.createElement('div');
     page.className = 'pdf-page';
-    // As in Google Docs, the name is the file name and is not printed on the page.
-    lines.forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'pl';
-      if (!line.length) div.innerHTML = '&nbsp;';
-      line.forEach(tok => {
-        if (tok.type === 'text') {
-          let node = document.createTextNode(tok.text);
-          if (tok.u) { const u = document.createElement('u'); u.appendChild(node); node = u; }
-          if (tok.i) { const i = document.createElement('i'); i.appendChild(node); node = i; }
-          if (tok.b) { const b = document.createElement('b'); b.appendChild(node); node = b; }
-          div.appendChild(node);
-        } else if (tok.type === 'math') {
-          const img = document.createElement('img');
-          img.className = 'math';
-          const cached = tok.el;
-          if (cached && cached.getAttribute('src')) {
-            img.src = cached.src;
-            img.style.cssText = cached.style.cssText;
-          } else {
-            renderLatex(tok.latex).then(r => applyRender(img, r));
-          }
-          div.appendChild(img);
-        } else if (tok.type === 'image') {
-          const img = document.createElement('img');
-          img.className = 'pasted';
-          img.src = tok.src;
-          if (tok.el && editor.clientWidth) {
-            const ratio = Math.min(1, tok.el.getBoundingClientRect().width / editor.clientWidth);
-            img.style.width = (ratio * 100).toFixed(1) + '%';
-          }
-          div.appendChild(img);
-        }
-      });
-      page.appendChild(div);
+    const copy = editor.cloneNode(true);
+    $$('.math-editor', copy).forEach(w => w.remove());
+    $$('[contenteditable]', copy).forEach(el => el.removeAttribute('contenteditable'));
+    $$('img.math', copy).forEach(img => {
+      if (img.getAttribute('src')) return;
+      const latex = img.dataset.latex || img.alt;
+      if (latex) renderLatex(latex).then(r => applyRender(img, r)).catch(() => {});
     });
+    while (copy.firstChild) page.appendChild(copy.firstChild);
+    collectUnits(page).forEach(u => { if (!u.pb) u.el.classList.add('pl'); });
     return page;
+  }
+
+  // "1 / 3" in the middle of each page's bottom margin, as on screen.
+  function addPageNumbers(pdf) {
+    const n = pdf.internal.getNumberOfPages();
+    const w = pdf.internal.pageSize.getWidth();
+    const h = pdf.internal.pageSize.getHeight();
+    for (let i = 1; i <= n; i++) {
+      pdf.setPage(i);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(9);
+      pdf.setTextColor(110, 110, 110);
+      pdf.text(i + ' / ' + n, w / 2, h - 9, { align: 'center', baseline: 'middle' });
+    }
   }
 
   let pdfBusy = false;
@@ -2252,13 +3297,16 @@
       const page = buildPrintable();
       await Promise.all($$('img', page).map(img => (img.complete && img.naturalWidth) ? null : new Promise(res => { img.onload = img.onerror = res; })));
       const blob = await window.html2pdf().set({
-        margin: [16, 16, 16, 16],
+        margin: [18, 16, 18, 16],
         filename,
         image: { type: 'jpeg', quality: 0.96 },
-        html2canvas: { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false },
+        // scrollX/Y 0: otherwise a scrolled page shifts the picture down, leaving blank pages and cutting the end.
+        html2canvas: { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, scrollX: 0, scrollY: 0 },
         jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
-        pagebreak: { mode: ['css'], avoid: ['.pl', 'h1'] }
-      }).from(page).outputPdf('blob');
+        pagebreak: { mode: ['css'], avoid: ['.pl'] }
+      }).from(page).toPdf().get('pdf').then(pdf => {
+        if (settings.pageNumbers !== false) addPageNumbers(pdf);
+      }).outputPdf('blob');
       const message = await target.write(blob);
       toast(message || t('pdfDone'));
     } catch (err) {
@@ -2339,6 +3387,16 @@
     settings.fit = e.target.checked;
     saveSettings();
     applyToolSettings();
+  });
+  $('#mafy-enabled').addEventListener('change', e => {
+    settings.mafy = e.target.checked;
+    saveSettings();
+    applyToolSettings();
+  });
+  $('#page-numbers').addEventListener('change', e => {
+    settings.pageNumbers = e.target.checked;
+    saveSettings();
+    applyPageNumbers();
   });
   $('#lang-select').addEventListener('change', e => {
     lang = window.ME_I18N[e.target.value] ? e.target.value : 'en';
@@ -2433,6 +3491,12 @@
 
   buildToolbar();
   editor.innerHTML = '<div><br></div>';
+  applyZoom();
+  applyPageNumbers();
+  // On a phone the outline would cover the page, so it opens only when asked for.
+  setOutline(!!settings.outline && window.innerWidth > 760, false);
+  // The same for the split view.
+  setSide(!!settings.side && settings.mafy !== false && window.innerWidth > 760, { remember: false, animate: false });
   applyI18n();
   loadSaveFolder();
   updateToolbarMode();

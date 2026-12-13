@@ -1,7 +1,10 @@
 /*
  * Measurement data and curve fitting: a table of (x, y) points, drawn as a scatter plot with a fitted curve,
  * its equation and R². Kept as a spec so the picture can be opened and changed again:
- *   { v: 1, x: { name, unit }, y: { name, unit }, rows: [[x, y], …], model, origin, grid, eq }
+ *   { v: 1, x: { name, unit }, y: { name, unit }, rows: [[x, y], …], model, origin, grid, eq,
+ *     calc: [{ name, unit, expr }, …],        calculated columns, such as 1/V (keys c0, c1, …)
+ *     axes: [key, key],                       the columns on the horizontal and vertical axis
+ *     tools: { interp: x, tangent: x, integral: [a, b] } }   analysis, each one null when not used
  */
 (function () {
   'use strict';
@@ -154,6 +157,229 @@
     return { f, terms, r2: ssTot > 0 ? 1 - ssRes / ssTot : null };
   }
 
+  /* ---------- calculated columns ---------- */
+
+  const MAX_CALC = 3;
+  const DEG = Math.PI / 180;
+  // Angles in degrees, as in school physics.
+  const FUNCS = {
+    sqrt: Math.sqrt, ln: Math.log, lg: Math.log10, log: Math.log10, exp: Math.exp, abs: Math.abs,
+    sin: v => Math.sin(v * DEG), cos: v => Math.cos(v * DEG), tan: v => Math.tan(v * DEG),
+    asin: v => Math.asin(v) / DEG, acos: v => Math.acos(v) / DEG, atan: v => Math.atan(v) / DEG
+  };
+
+  /*
+   * A formula of the other columns, such as 1/V, p*V, s/t^2, 2s/t², sqrt(l), ln(p). Read without eval:
+   * + − · / ^ ² ³ √, brackets, the functions above, π and e; "2t" means 2·t, "0,5" is a number.
+   * known: column name → index. Returns { f(values) } or { error, name }.
+   */
+  function compileExpr(text, known) {
+    const src = String(text || '').trim();
+    if (!src) return { error: 'calcEmpty' };
+    const toks = [];
+    let i = 0;
+    while (i < src.length) {
+      const rest = src.slice(i);
+      let m;
+      if (/^\s/.test(rest)) { i++; continue; }
+      if ((m = /^(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][-+]?\d+)?/.exec(rest))) {
+        toks.push({ t: 'num', v: parseFloat(m[0].replace(',', '.')) });
+        i += m[0].length;
+        continue;
+      }
+      if ((m = /^[\p{L}][\p{L}\p{Nd}_]*/u.exec(rest))) {
+        toks.push({ t: 'id', v: m[0] });
+        i += m[0].length;
+        continue;
+      }
+      const ch = src[i++];
+      const op = { '*': '*', '·': '*', '×': '*', '⋅': '*', '/': '/', '÷': '/', '+': '+', '-': '-', '−': '-', '–': '-',
+        '^': '^', '(': '(', ')': ')', '√': '√' }[ch];
+      if (op) toks.push({ t: 'op', v: op });
+      else if (ch === '²' || ch === '³') toks.push({ t: 'op', v: '^' }, { t: 'num', v: ch === '²' ? 2 : 3 });
+      else return { error: 'calcSyntax' };
+    }
+    let p = 0;
+    const peek = () => toks[p];
+    const isOp = (tk, v) => tk && tk.t === 'op' && tk.v === v;
+    const expect = v => { if (!isOp(toks[p], v)) throw 'syntax'; p++; };
+    const startsAtom = tk => tk && (tk.t === 'num' || tk.t === 'id' || isOp(tk, '(') || isOp(tk, '√'));
+    function expr() {
+      let a = term();
+      while (isOp(peek(), '+') || isOp(peek(), '-')) {
+        const minus = toks[p++].v === '-';
+        const l = a, r = term();
+        a = minus ? v => l(v) - r(v) : v => l(v) + r(v);
+      }
+      return a;
+    }
+    function term() {
+      let a = unary();
+      for (;;) {
+        const tk = peek();
+        if (isOp(tk, '*') || isOp(tk, '/')) {
+          p++;
+          const l = a, r = unary();
+          a = tk.v === '*' ? v => l(v) * r(v) : v => l(v) / r(v);
+        } else if (startsAtom(tk)) {
+          const l = a, r = unary();
+          a = v => l(v) * r(v);
+        } else return a;
+      }
+    }
+    function unary() {
+      if (isOp(peek(), '-')) { p++; const a = unary(); return v => -a(v); }
+      if (isOp(peek(), '+')) { p++; return unary(); }
+      return power();
+    }
+    function power() {
+      const base = atom();
+      if (!isOp(peek(), '^')) return base;
+      p++;
+      const ex = unary();
+      return v => Math.pow(base(v), ex(v));
+    }
+    function atom() {
+      const tk = toks[p++];
+      if (!tk) throw 'syntax';
+      if (tk.t === 'num') { const c = tk.v; return () => c; }
+      if (isOp(tk, '(')) { const a = expr(); expect(')'); return a; }
+      if (isOp(tk, '√')) { const a = atom(); return v => Math.sqrt(a(v)); }
+      if (tk.t === 'id') {
+        const fn = FUNCS[tk.v.toLowerCase()];
+        if (fn && isOp(peek(), '(')) { p++; const a = expr(); expect(')'); return v => fn(a(v)); }
+        if (Object.prototype.hasOwnProperty.call(known, tk.v)) { const k = known[tk.v]; return v => v[k]; }
+        if (tk.v === 'π' || tk.v === 'pi') return () => Math.PI;
+        if (tk.v === 'e') return () => Math.E;
+        throw { unknown: tk.v };
+      }
+      throw 'syntax';
+    }
+    try {
+      const f = expr();
+      if (p < toks.length) return { error: 'calcSyntax' };
+      return { f };
+    } catch (err) {
+      return err && err.unknown ? { error: 'calcUnknown', name: err.unknown } : { error: 'calcSyntax' };
+    }
+  }
+
+  /*
+   * Every column of the table with its value on each row: the two measured ones (keys x, y) and the
+   * calculated ones (c0, c1, …), which may use the measured ones and the calculated ones before them.
+   */
+  function columns(spec) {
+    const cols = [
+      { key: 'x', name: spec.x.name, unit: spec.x.unit, values: spec.rows.map(r => r[0]) },
+      { key: 'y', name: spec.y.name, unit: spec.y.unit, values: spec.rows.map(r => r[1]) }
+    ];
+    const known = {};
+    const add = (name, idx) => { if (name && !Object.prototype.hasOwnProperty.call(known, name)) known[name] = idx; };
+    add(spec.x.name, 0);
+    add(spec.y.name, 1);
+    add('x', 0);
+    add('y', 1);
+    spec.calc.forEach((c, i) => {
+      const code = compileExpr(c.expr, Object.assign({}, known));
+      const values = spec.rows.map((r, j) => {
+        if (!code.f) return NaN;
+        const v = code.f(cols.map(col => col.values[j]));
+        return isFinite(v) ? v : NaN;
+      });
+      cols.push({ key: 'c' + i, name: c.name, unit: c.unit, expr: c.expr, values, error: code.f ? null : code });
+      add(c.name, cols.length - 1);
+    });
+    return cols;
+  }
+
+  // The two columns on the axes, and the points they make.
+  function plotted(spec, cols) {
+    const pick = key => cols.find(c => c.key === key);
+    const cx = pick(spec.axes[0]) || cols[0], cy = pick(spec.axes[1]) || cols[1];
+    const pts = [];
+    cx.values.forEach((v, j) => { if (isFinite(v) && isFinite(cy.values[j])) pts.push([v, cy.values[j]]); });
+    return { cx, cy, pts };
+  }
+
+  /* ---------- analysis: interpolation, tangent (derivative) and integral (area) ---------- */
+
+  // The points joined by straight lines (in the order of x; equal x values are averaged).
+  function polyline(pts) {
+    const by = new Map();
+    pts.forEach(([x, y]) => { const a = by.get(x) || [0, 0]; a[0] += y; a[1]++; by.set(x, a); });
+    return Array.from(by.entries()).map(([x, a]) => [x, a[0] / a[1]]).sort((a, b) => a[0] - b[0]);
+  }
+
+  function lineValue(poly, x) {
+    if (poly.length < 2 || x < poly[0][0] || x > poly[poly.length - 1][0]) return NaN;
+    for (let i = 1; i < poly.length; i++) {
+      if (x <= poly[i][0]) {
+        const [x0, y0] = poly[i - 1], [x1, y1] = poly[i];
+        return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+      }
+    }
+    return NaN;
+  }
+
+  // From the data: the slope at each point from its neighbours, and in between from the two around it.
+  function lineSlope(poly, x) {
+    const n = poly.length;
+    if (n < 2 || x < poly[0][0] || x > poly[n - 1][0]) return NaN;
+    const d = poly.map((p, i) => {
+      const a = poly[Math.max(0, i - 1)], b = poly[Math.min(n - 1, i + 1)];
+      return (b[1] - a[1]) / (b[0] - a[0]);
+    });
+    for (let i = 1; i < n; i++) {
+      if (x <= poly[i][0]) {
+        const t = (x - poly[i - 1][0]) / (poly[i][0] - poly[i - 1][0]);
+        return d[i - 1] + (d[i] - d[i - 1]) * t;
+      }
+    }
+    return NaN;
+  }
+
+  function lineArea(poly, a, b) {
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    if (poly.length < 2 || lo < poly[0][0] || hi > poly[poly.length - 1][0]) return NaN;
+    const xs = [lo].concat(poly.map(p => p[0]).filter(x => x > lo && x < hi), [hi]);
+    let s = 0;
+    for (let i = 1; i < xs.length; i++) s += (xs[i] - xs[i - 1]) * (lineValue(poly, xs[i]) + lineValue(poly, xs[i - 1])) / 2;
+    return b < a ? -s : s;
+  }
+
+  function curveArea(f, a, b) {
+    const n = 1000, h = (b - a) / n;
+    let s = f(a) + f(b);
+    for (let i = 1; i < n; i++) s += (i % 2 ? 4 : 2) * f(a + i * h);
+    return s * h / 3;
+  }
+
+  // The results of the analysis tools that are filled in, from the fitted curve when there is one.
+  function measure(tools, pts, good) {
+    const out = {};
+    const poly = polyline(pts);
+    const span = poly.length ? (poly[poly.length - 1][0] - poly[0][0]) || 1 : 1;
+    const value = x => good ? good.f(x) : lineValue(poly, x);
+    const ok = v => typeof v === 'number' && isFinite(v);
+    if (tools.interp != null) {
+      const y = value(tools.interp);
+      out.interp = ok(y) ? { x: tools.interp, y } : { error: good ? 'toolUndefined' : 'toolRange' };
+    }
+    if (tools.tangent != null) {
+      const x = tools.tangent, h = span * 1e-5;
+      const y = value(x);
+      const k = good ? (good.f(x + h) - good.f(x - h)) / (2 * h) : lineSlope(poly, x);
+      out.tangent = ok(y) && ok(k) ? { x, y, k } : { error: good ? 'toolUndefined' : 'toolRange' };
+    }
+    if (tools.integral) {
+      const [a, b] = tools.integral;
+      const area = good ? curveArea(good.f, a, b) : lineArea(poly, a, b);
+      out.integral = ok(area) ? { a, b, area } : { error: good ? 'toolUndefined' : 'toolRange' };
+    }
+    out.source = good ? 'fit' : 'data';
+    return out;
+  }
+
   /* ---------- names and equations ---------- */
 
   // "v0" → v₀, "E_k" → E with subscript k, "Δt" stays. Only letters and digits are kept.
@@ -170,8 +396,26 @@
     return p.sub ? main + '_{\\mathrm{' + p.sub + '}}' : main;
   }
 
-  function equationTex(spec, res) {
-    const X = nameTex(spec.x.name || 'x'), Y = nameTex(spec.y.name || 'y');
+  // A column in formulas: its name, or for a calculated column without one its formula in brackets.
+  function colTex(col) {
+    if (col.name) return nameTex(col.name);
+    if (col.key === 'x' || col.key === 'y') return col.key;
+    const f = texSafe(col.expr || '?').replace(/[*·]/g, '\\cdot ').replace(/\^\(?(-?[\d.,]+)\)?/g, '^{$1}');
+    return '\\left(' + f + '\\right)';
+  }
+
+  // Text from the user inside a formula: TeX's own characters are left out (% would start a comment).
+  function texSafe(s) {
+    return String(s).replace(/[\\$&#~{}]/g, '').replace(/%/g, '\\%');
+  }
+
+  function unitTex(u) {
+    return u ? '\\,\\mathrm{' + texSafe(u).replace(/ /g, '\\ ') + '}' : '';
+  }
+
+  // ax: { x: column, y: column }
+  function equationTex(ax, res) {
+    const X = colTex(ax.x), Y = colTex(ax.y);
     const tm = res.terms;
     if (tm.inverse != null) return Y + '=\\frac{' + texNum(tm.inverse) + '}{' + X + '}';
     if (tm.power) return Y + '=' + texNum(tm.power[0]) + '\\cdot ' + X + '^{' + texNum(tm.power[1]) + '}';
@@ -185,6 +429,44 @@
       out += (out ? (neg ? '-' : '+') : (neg ? '-' : '')) + v + xs;
     });
     return Y + '=' + (out || '0');
+  }
+
+  // Units of a slope and of an area: kPa and 1/ml give kPa·ml and kPa/ml.
+  const wrapUnit = u => (/[·/*]/.test(u) ? '(' + u + ')' : u);
+  function divUnit(a, b) {
+    if (!b) return a;
+    if (/^1\//.test(b)) return mulUnit(a, b.slice(2));
+    if (a === b) return '';
+    if (a && a.endsWith('/' + b)) return a + '²';             // m/s ÷ s = m/s²
+    return (a || '1') + '/' + wrapUnit(b);
+  }
+  function mulUnit(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (/^1\//.test(b)) return divUnit(a, b.slice(2));
+    if (/^1\//.test(a)) return divUnit(b, a.slice(2));
+    if (a.endsWith('/' + b)) return a.slice(0, -b.length - 1);  // m/s · s = m
+    if (b.endsWith('/' + a)) return b.slice(0, -a.length - 1);
+    if (a.endsWith('/' + b + '²')) return a.slice(0, -1);        // m/s² · s = m/s
+    if (a === b) return a + '²';
+    return a + '·' + b;
+  }
+
+  // The results of the analysis as formulas, with units: y(x₀), dy/dx at x₀ and ∫ y dx.
+  function toolTex(ax, m) {
+    const X = colTex(ax.x), Y = colTex(ax.y);
+    const xu = ax.x.unit, yu = ax.y.unit;
+    const out = [];
+    if (m.interp && !m.interp.error) out.push(Y + '\\left(' + texNum(m.interp.x) + '\\right)=' + texNum(m.interp.y) + unitTex(yu));
+    if (m.tangent && !m.tangent.error) {
+      const u = divUnit(yu, xu);
+      out.push('\\left.\\frac{\\mathrm{d}' + Y + '}{\\mathrm{d}' + X + '}\\right|_{' + X + '=' + texNum(m.tangent.x) + '}=' + texNum(m.tangent.k) + unitTex(u));
+    }
+    if (m.integral && !m.integral.error) {
+      const u = mulUnit(yu, xu);
+      out.push('\\int_{' + texNum(m.integral.a) + '}^{' + texNum(m.integral.b) + '}' + Y + '\\,\\mathrm{d}' + X + '=' + texNum(m.integral.area) + unitTex(u));
+    }
+    return out;
   }
 
   function r2Tex(r2) {
@@ -203,11 +485,25 @@
       .filter(r => Array.isArray(r) && r.length >= 2)
       .map(r => [Number(r[0]), Number(r[1])])
       .filter(r => isFinite(r[0]) && isFinite(r[1]) && Math.abs(r[0]) < 1e100 && Math.abs(r[1]) < 1e100);
+    const calc = (Array.isArray(s.calc) ? s.calc : []).slice(0, MAX_CALC).map(c => ({
+      name: String((c && c.name) || '').slice(0, 12),
+      unit: String((c && c.unit) || '').slice(0, 16),
+      expr: String((c && c.expr) || '').slice(0, 80)
+    }));
+    const keys = ['x', 'y'].concat(calc.map((c, i) => 'c' + i));
+    const axes = Array.isArray(s.axes) && s.axes.length === 2 && s.axes.every(k => keys.indexOf(k) >= 0) ? s.axes.slice() : ['x', 'y'];
+    const t = s.tools && typeof s.tools === 'object' ? s.tools : {};
+    const at = v => (typeof v === 'number' && isFinite(v) && Math.abs(v) < 1e100 ? v : null);
+    const integral = Array.isArray(t.integral) && at(t.integral[0]) != null && at(t.integral[1]) != null && t.integral[0] !== t.integral[1]
+      ? [t.integral[0], t.integral[1]] : null;
     return {
       v: 1,
       x: axis(s.x),
       y: axis(s.y),
       rows,
+      calc,
+      axes,
+      tools: { interp: at(t.interp), tangent: at(t.tangent), integral },
       model: MODELS.indexOf(s.model) >= 0 ? s.model : 'linear',
       origin: s.origin !== false,
       grid: s.grid !== false,
@@ -245,8 +541,9 @@
   function axisTitle(ctx, axis, x, y, align) {
     const p = nameParts(axis.name || '');
     const pieces = [];
-    if (p.main) pieces.push({ text: p.main, font: 'italic 16px ' + MATH_FONT, dy: 0 });
-    if (p.sub) pieces.push({ text: p.sub, font: '11px ' + FONT, dy: 4 });
+    if (!axis.name && axis.expr) pieces.push({ text: axis.expr, font: '14px ' + FONT, dy: 0 });
+    else if (p.main) pieces.push({ text: p.main, font: 'italic 16px ' + MATH_FONT, dy: 0 });
+    if (p.sub && axis.name) pieces.push({ text: p.sub, font: '11px ' + FONT, dy: 4 });
     if (axis.unit) pieces.push({ text: (pieces.length ? ' ' : '') + '(' + axis.unit + ')', font: '13px ' + FONT, dy: 0 });
     let total = 0;
     pieces.forEach(pc => { ctx.font = pc.font; pc.w = ctx.measureText(pc.text).width; total += pc.w; });
@@ -268,11 +565,19 @@
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, W, H);
 
-    const pts = spec.rows;
+    const cols = columns(spec);
+    const { cx, cy, pts } = plotted(spec, cols);
+    const ax = { x: cx, y: cy };
     const result = pts.length && spec.model !== 'none' ? fit(spec.model, pts) : null;
     const good = result && !result.error ? result : null;
-    const xs = pts.length ? pts.map(p => p[0]) : [0, 10];
-    const ys = pts.length ? pts.map(p => p[1]) : [0, 10];
+    const tools = spec.tools;
+    const m = pts.length ? measure(tools, pts, good) : {};
+    // The places the analysis looks at are inside the picture too.
+    const toolXs = [m.interp, m.tangent].filter(r => r && !r.error).map(r => r.x)
+      .concat(m.integral && !m.integral.error ? [m.integral.a, m.integral.b] : []);
+    const toolYs = [m.interp, m.tangent].filter(r => r && !r.error).map(r => r.y);
+    const xs = pts.length ? pts.map(p => p[0]).concat(toolXs) : [0, 10];
+    const ys = pts.length ? pts.map(p => p[1]).concat(toolYs) : [0, 10];
     const [xmin, xmax] = range(xs, spec.origin);
     const [ymin, ymax] = range(ys, spec.origin);
 
@@ -330,8 +635,33 @@
       ctx.fillText(fmt(v, sy), L - 7, Y);
     }
     ctx.fillStyle = '#1f2328';
-    axisTitle(ctx, spec.x.name || spec.x.unit ? spec.x : { name: 'x', unit: '' }, R + 8, H - 9, 'right');
-    axisTitle(ctx, spec.y.name || spec.y.unit ? spec.y : { name: 'y', unit: '' }, L + 10, 22, 'left');
+    const title = (c, fallback) => (c.name || c.unit || c.expr ? c : { name: fallback, unit: '' });
+    axisTitle(ctx, title(cx, 'x'), R + 8, H - 9, 'right');
+    axisTitle(ctx, title(cy, 'y'), L + 10, 22, 'left');
+
+    // the area of the integral, under the curve (or the lines between the points) down to y = 0
+    const value = x => (good ? good.f(x) : lineValue(polyline(pts), x));
+    const plotClip = () => { ctx.save(); ctx.beginPath(); ctx.rect(L, T - 4, R - L, B - T + 4); ctx.clip(); };
+    if (m.integral && !m.integral.error) {
+      const a = Math.min(m.integral.a, m.integral.b), b = Math.max(m.integral.a, m.integral.b);
+      const base = Math.max(T, Math.min(B, py(0)));
+      plotClip();
+      ctx.beginPath();
+      ctx.moveTo(px(a), base);
+      for (let k = 0; k <= 200; k++) {
+        const x = a + (b - a) * k / 200;
+        const y = value(x);
+        if (isFinite(y)) ctx.lineTo(px(x), py(y));
+      }
+      ctx.lineTo(px(b), base);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(36, 87, 197, .18)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(36, 87, 197, .55)';
+      ctx.lineWidth = 1;
+      [a, b].forEach(x => { ctx.beginPath(); ctx.moveTo(px(x), base); ctx.lineTo(px(x), py(value(x))); ctx.stroke(); });
+      ctx.restore();
+    }
 
     // fitted curve, over the whole width
     const curve = [];
@@ -366,10 +696,51 @@
       ctx.fill();
     });
 
-    // equation and R², in the corner with the fewest points and least curve
-    if (good && spec.eq && env && env.renderLatex) {
+    // the tangent: a line through the point with the slope found there
+    const ring = (x, y, color) => {
+      ctx.beginPath();
+      ctx.arc(px(x), py(y), 5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+    };
+    if (m.tangent && !m.tangent.error) {
+      const { x, y, k } = m.tangent;
+      // A third of the width, the same length on the screen whatever the slope.
+      const dx = 1, dy = -k * (B - T) / (ymax - ymin) / ((R - L) / (xmax - xmin));
+      const len = (R - L) / 6 / Math.hypot(dx, dy);
+      plotClip();
+      ctx.strokeStyle = '#c62828';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px(x) - dx * len, py(y) - dy * len);
+      ctx.lineTo(px(x) + dx * len, py(y) + dy * len);
+      ctx.stroke();
+      ctx.restore();
+      ring(x, y, '#c62828');
+    }
+    // interpolation: the point, with dashed lines to both axes
+    if (m.interp && !m.interp.error) {
+      const { x, y } = m.interp;
+      plotClip();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = '#7b1fa2';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(px(x), B); ctx.lineTo(px(x), py(y)); ctx.lineTo(L, py(y));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      ring(x, y, '#7b1fa2');
+    }
+
+    // equation, R² and the results of the analysis, in the corner with the fewest points and least curve
+    const texRows = (good && spec.eq ? [equationTex(ax, good), r2Tex(good.r2)] : []).concat(toolTex(ax, m));
+    if (texRows.length && env && env.renderLatex) {
       const rows = [];
-      for (const tex of [equationTex(spec, good), r2Tex(good.r2)]) {
+      for (const tex of texRows) {
         try {
           const r = await env.renderLatex(tex);
           if (!r.error) rows.push({ img: await loadImg(r.src), w: r.w * 15, h: r.h * 15 });
@@ -403,7 +774,7 @@
       }
     }
 
-    return { canvas, result, spec };
+    return { canvas, result, spec, cols, ax, measured: m };
   }
 
   /* ---------- spreadsheets: .ods (LibreOffice Calc, Abitti) and .csv ---------- */
@@ -697,14 +1068,18 @@
         td.appendChild(input);
         tr.appendChild(td);
       }
+      for (let k = calcHeads().length; k > 0; k--) tr.appendChild(calcCell());
       tbody.appendChild(tr);
     }
   }
 
+  // rowOf: for each line of the table, its place in rows (or -1).
   function readRows() {
     const rows = [];
+    const rowOf = [];
     let bad = 0;
     Array.from(tbody.children).forEach(tr => {
+      rowOf.push(-1);
       const cells = tr.querySelectorAll('input');
       const x = parseNum(cells[0].value), y = parseNum(cells[1].value);
       const wrong = [x, y].map(v => typeof v === 'number' && isNaN(v));
@@ -713,16 +1088,112 @@
       if (wrong[0] || wrong[1]) { bad++; return; }
       if (x == null && y == null) return;
       if (x == null || y == null) { bad++; return; }
+      rowOf[rowOf.length - 1] = rows.length;
       rows.push([x, y]);
     });
-    return { rows, bad };
+    return { rows, bad, rowOf };
   }
+
+  /* ---------- calculated columns in the table ---------- */
+
+  const calcHeads = () => Array.from(dialog.querySelectorAll('.fit-table thead .fit-calc-head'));
+
+  function calcCell() {
+    const td = document.createElement('td');
+    td.className = 'fit-calc-cell';
+    return td;
+  }
+
+  function addCalcColumn(def) {
+    if (calcHeads().length >= MAX_CALC) return null;
+    const t = env.t;
+    const th = document.createElement('th');
+    th.className = 'fit-calc-head';
+    th.innerHTML = '<span class="fit-head">' +
+      '<input class="field fit-name" data-k="name" type="text" maxlength="12" autocomplete="off" spellcheck="false">' +
+      '<input class="field fit-unit" data-k="unit" type="text" maxlength="16" autocomplete="off" spellcheck="false"></span>' +
+      '<span class="fit-expr-row"><span class="fit-eqsign">=</span>' +
+      '<input class="field fit-expr" data-k="expr" type="text" maxlength="80" autocomplete="off" spellcheck="false">' +
+      '<button type="button" class="btn plain icon-only fit-calc-remove"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button></span>';
+    const [name, unit, expr] = ['name', 'unit', 'expr'].map(k => th.querySelector('[data-k="' + k + '"]'));
+    name.title = t('fitName');
+    unit.title = unit.placeholder = t('fitUnit');
+    expr.title = t('fitCalcExpr');
+    expr.placeholder = t('fitCalcExample');
+    th.querySelector('.fit-calc-remove').title = t('fitCalcRemove');
+    th.querySelector('.fit-calc-remove').setAttribute('aria-label', t('fitCalcRemove'));
+    if (def) { name.value = def.name; unit.value = def.unit; expr.value = def.expr; }
+    dialog.querySelector('.fit-table thead tr').appendChild(th);
+    Array.from(tbody.children).forEach(tr => tr.appendChild(calcCell()));
+    dialog.querySelector('.fit-layout').classList.add('has-calc');
+    return th;
+  }
+
+  function removeCalcColumn(th) {
+    const i = calcHeads().indexOf(th);
+    if (i < 0) return;
+    th.remove();
+    Array.from(tbody.children).forEach(tr => { const td = tr.children[2 + i]; if (td) td.remove(); });
+    // An axis showing that column goes back to the measured one; later columns move up a place.
+    ['fit-axis-x', 'fit-axis-y'].forEach((id, k) => {
+      const sel = $(id);
+      const m = /^c(\d+)$/.exec(sel.value);
+      if (m && Number(m[1]) === i) sel.value = k ? 'y' : 'x';
+      else if (m && Number(m[1]) > i) { const v = 'c' + (Number(m[1]) - 1); sel.dataset.want = v; }
+    });
+    dialog.querySelector('.fit-layout').classList.toggle('has-calc', calcHeads().length > 0);
+    scheduleRender();
+  }
+
+  function readCalc() {
+    return calcHeads().map(th => ({
+      name: th.querySelector('[data-k="name"]').value.trim(),
+      unit: th.querySelector('[data-k="unit"]').value.trim(),
+      expr: th.querySelector('[data-k="expr"]').value.trim()
+    }));
+  }
+
+  // The column choices for the axes follow the names in the table.
+  function refreshAxes(cols) {
+    const has = cols.length > 2;
+    $('fit-axes').hidden = !has;
+    ['fit-axis-x', 'fit-axis-y'].forEach((id, k) => {
+      const sel = $(id);
+      const want = sel.dataset.want || sel.value || (k ? 'y' : 'x');
+      delete sel.dataset.want;
+      sel.innerHTML = '';
+      cols.forEach(c => {
+        const o = document.createElement('option');
+        o.value = c.key;
+        o.textContent = (c.name || c.expr || c.key) + (c.unit ? ' (' + c.unit + ')' : '');
+        sel.appendChild(o);
+      });
+      sel.value = cols.some(c => c.key === want) ? want : (k ? 'y' : 'x');
+    });
+  }
+
+  function readTools() {
+    const read = id => {
+      const el = $(id);
+      const v = parseNum(el.value);
+      el.classList.toggle('has-error', typeof v === 'number' && isNaN(v));
+      return typeof v === 'number' && isFinite(v) ? v : null;
+    };
+    const a = read('fit-int-a'), b = read('fit-int-b');
+    return { interp: read('fit-interp'), tangent: read('fit-tangent'), integral: a != null && b != null && a !== b ? [a, b] : null };
+  }
+
+  // The chosen column, or the one asked for before the list was filled in.
+  const axisKey = (id, fallback) => $(id).dataset.want || $(id).value || fallback;
 
   function currentSpec() {
     return {
       x: { name: $('fit-xname').value.trim(), unit: $('fit-xunit').value.trim() },
       y: { name: $('fit-yname').value.trim(), unit: $('fit-yunit').value.trim() },
       rows: readRows().rows,
+      calc: readCalc(),
+      axes: calcHeads().length ? [axisKey('fit-axis-x', 'x'), axisKey('fit-axis-y', 'y')] : ['x', 'y'],
+      tools: readTools(),
       model: modelSel.value,
       origin: $('fit-origin').checked,
       grid: $('fit-grid').checked,
@@ -747,13 +1218,39 @@
     if (read.bad) messages.push(t('fitBadCells', { n: read.bad }));
     if (!spec.rows.length) messages.push(t('fitNoData'));
     if (res.result && res.result.error) messages.push(t(res.result.error, { n: res.result.n }));
+    // calculated columns: their values in the table, and what is wrong with a formula
+    refreshAxes(res.cols);
+    const heads = calcHeads();
+    res.cols.slice(2).forEach((col, i) => {
+      const expr = heads[i] && heads[i].querySelector('[data-k="expr"]');
+      const err = col.error && col.error.error !== 'calcEmpty' ? col.error : null;
+      if (expr) {
+        expr.classList.toggle('has-error', !!err);
+        expr.title = err ? t(err.error, { name: err.name }) : t('fitCalcExpr');
+      }
+      if (err) messages.push((col.name || col.expr) + ': ' + t(err.error, { name: err.name }));
+    });
+    Array.from(tbody.children).forEach((tr, j) => {
+      const at = read.rowOf[j];
+      res.cols.slice(2).forEach((col, i) => {
+        const td = tr.children[2 + i];
+        if (td) td.textContent = at >= 0 && isFinite(col.values[at]) ? plainNum(col.values[at], 5) : '';
+      });
+    });
+    const axisName = res.ax.x.name || res.ax.x.expr || 'x';
+    dialog.querySelectorAll('.fit-var').forEach(el => { el.textContent = axisName; });
+    const m = res.measured || {};
+    ['interp', 'tangent', 'integral'].forEach(k => {
+      if (m[k] && m[k].error) messages.push(t('fit' + k[0].toUpperCase() + k.slice(1)) + ': ' + t(m[k].error));
+    });
     errorEl.textContent = messages.join(' · ');
     const good = res.result && !res.result.error ? res.result : null;
-    lastEquation = good ? equationTex(res.spec, good) : '';
+    lastEquation = good ? equationTex(res.ax, good) : '';
     resultEl.replaceChildren();
     copyBtn.hidden = !good;
-    if (good && env.renderLatex) {
-      for (const tex of [lastEquation, r2Tex(good.r2)]) {
+    const lines = (good ? [lastEquation, r2Tex(good.r2)] : []).concat(toolTex(res.ax, m));
+    if (lines.length && env.renderLatex) {
+      for (const tex of lines) {
         const r = await env.renderLatex(tex).catch(() => null);
         if (token !== renderToken) return;
         if (r && !r.error) {
@@ -905,7 +1402,20 @@
     tbody.addEventListener('paste', onPaste);
     tbody.addEventListener('keydown', onKeydown);
     ['fit-xname', 'fit-xunit', 'fit-yname', 'fit-yunit'].forEach(id => $(id).addEventListener('input', scheduleRender));
-    ['fit-model', 'fit-origin', 'fit-grid', 'fit-eq'].forEach(id => $(id).addEventListener('change', scheduleRender));
+    ['fit-model', 'fit-origin', 'fit-grid', 'fit-eq', 'fit-axis-x', 'fit-axis-y'].forEach(id => $(id).addEventListener('change', scheduleRender));
+    ['fit-interp', 'fit-tangent', 'fit-int-a', 'fit-int-b'].forEach(id => $(id).addEventListener('input', scheduleRender));
+    const thead = dialog.querySelector('.fit-table thead');
+    thead.addEventListener('input', e => { if (e.target.closest('.fit-calc-head')) scheduleRender(); });
+    thead.addEventListener('click', e => {
+      const remove = e.target.closest('.fit-calc-remove');
+      if (remove) removeCalcColumn(remove.closest('.fit-calc-head'));
+    });
+    $('fit-add-calc').addEventListener('click', () => {
+      const th = addCalcColumn(null);
+      if (!th) { env.toast(env.t('fitCalcMax', { n: MAX_CALC }), true); return; }
+      th.querySelector('[data-k="name"]').focus();
+      scheduleRender();
+    });
     $('fit-add').addEventListener('click', () => {
       addRows(5);
       const first = Array.from(tbody.querySelectorAll('tr')).find(tr => !tr.querySelector('input').value);
@@ -915,6 +1425,32 @@
     $('fit-file').addEventListener('change', e => {
       const file = e.target.files && e.target.files[0];
       e.target.value = '';
+      if (file) importFile(file);
+    });
+    // A data file can also be dropped anywhere on the window.
+    let dragDepth = 0;
+    const carriesFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0;
+    const endDrag = () => { dragDepth = 0; dialog.classList.remove('file-over'); };
+    dialog.addEventListener('dragenter', e => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      dragDepth++;
+      dialog.classList.add('file-over');
+    });
+    dialog.addEventListener('dragover', e => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    dialog.addEventListener('dragleave', e => {
+      if (!carriesFiles(e)) return;
+      if (--dragDepth <= 0) endDrag();
+    });
+    dialog.addEventListener('drop', e => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      endDrag();
+      const file = e.dataTransfer.files && e.dataTransfer.files[0];
       if (file) importFile(file);
     });
     $('fit-sheet').addEventListener('change', () => { fillColumns(true); applyImport(); });
@@ -955,8 +1491,19 @@
     $('fit-origin').checked = spec.origin;
     $('fit-grid').checked = spec.grid;
     $('fit-eq').checked = spec.eq;
+    calcHeads().forEach(th => th.remove());
     tbody.innerHTML = '';
+    spec.calc.forEach(c => addCalcColumn(c));
+    dialog.querySelector('.fit-layout').classList.toggle('has-calc', spec.calc.length > 0);
     addRows(Math.max(8, spec.rows.length + 2), spec.rows);
+    $('fit-axis-x').dataset.want = spec.axes[0];
+    $('fit-axis-y').dataset.want = spec.axes[1];
+    const tl = spec.tools;
+    $('fit-interp').value = tl.interp != null ? plainNum(tl.interp) : '';
+    $('fit-tangent').value = tl.tangent != null ? plainNum(tl.tangent) : '';
+    $('fit-int-a').value = tl.integral ? plainNum(tl.integral[0]) : '';
+    $('fit-int-b').value = tl.integral ? plainNum(tl.integral[1]) : '';
+    ['fit-interp', 'fit-tangent', 'fit-int-a', 'fit-int-b'].forEach(id => $(id).classList.remove('has-error'));
     imported = null;
     $('fit-import-bar').hidden = true;
     insertBtn.textContent = target ? env.t('plotUpdate') : env.t('plotInsert');
@@ -968,5 +1515,5 @@
     updatePreview();
   }
 
-  window.ME_FIT = { init, open, render, normalize, fit, parseNum, readOds, readCsv, readVernier, analyse, importFile, DISPLAY_WIDTH };
+  window.ME_FIT = { init, open, render, normalize, fit, parseNum, readOds, readCsv, readVernier, analyse, importFile, compileExpr, columns, measure, divUnit, mulUnit, DISPLAY_WIDTH };
 })();
