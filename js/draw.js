@@ -62,7 +62,8 @@
     grid: '<path d="M3.5 3.5h13v13h-13zM3.5 7.8h13M3.5 12.2h13M7.8 3.5v13M12.2 3.5v13"/>',
     undo: '<path d="M7.5 5L4 8.5 7.5 12"/><path d="M4.5 8.5H12a4 4 0 0 1 0 8H9"/>',
     redo: '<path d="M12.5 5L16 8.5 12.5 12"/><path d="M15.5 8.5H8a4 4 0 0 0 0 8h3"/>',
-    clear: '<path d="M4.5 6h11M8 6V4.5h4V6M6 6l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L14 6"/>'
+    clear: '<path d="M4.5 6h11M8 6V4.5h4V6M6 6l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L14 6"/>',
+    help: '<circle cx="10" cy="10" r="7.25"/><path d="M8 8.1a2.05 2.05 0 1 1 2.75 1.93c-.45.17-.75.6-.75 1.08v.39"/><circle class="dot" cx="10" cy="13.9" r=".55"/>'
   };
 
   let env = null;
@@ -1789,8 +1790,12 @@
   // The drawing as big as the window lets it be, with the toolbar and the buttons still on screen.
   function fitCanvas() {
     if (!dialog.open) return;
-    const chrome = dialog.scrollHeight - canvas.getBoundingClientRect().height;
-    dialog.style.setProperty('--draw-chrome', Math.ceil(chrome + 50) + 'px');
+    // offsetHeight: the size in the layout, without the dialog's opening animation (a scale).
+    const chrome = dialog.scrollHeight - canvas.offsetHeight;
+    // And the room the dialog leaves above and below itself, which is smaller on short windows.
+    const maxH = parseFloat(getComputedStyle(dialog).maxHeight);
+    const around = maxH > 0 ? Math.max(0, window.innerHeight - maxH) : 48;
+    dialog.style.setProperty('--draw-chrome', Math.ceil(chrome + around + 2) + 'px');
   }
 
   function buildTools() {
@@ -1911,7 +1916,13 @@
       scheduleRedraw();
     });
     c.dataset.action = 'clear';
-    actions.append(u, r, c);
+    // Shown only on short windows, where the help text is hidden to make the drawing bigger.
+    const h = iconButton('help', t('help'), () => {
+      h.setAttribute('aria-pressed', String(dialog.classList.toggle('show-hint')));
+      fitCanvas();
+    }, 'draw-help');
+    h.setAttribute('aria-pressed', String(dialog.classList.contains('show-hint')));
+    actions.append(u, r, c, h);
     buildParts();
     buildTriKinds();
   }

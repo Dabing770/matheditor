@@ -1416,6 +1416,19 @@ body.resizing-picture, body.resizing-picture * { cursor: nwse-resize !important;
   touch-action: none;
   cursor: crosshair;
 }
+/*
+ * On a short window (a laptop, or a browser with more bars or zoom) the drawing gets the height:
+ * the dialog comes closer to the edges, and the help text under the drawing waits behind the ?
+ * button. Only the height limits a 3:2 drawing there, so every line of text saved makes it bigger.
+ */
+.draw-btn.draw-help { display: none; }
+@media (max-height: 820px) {
+  #draw-dialog { max-height: calc(100vh - 16px); padding-top: 14px; padding-bottom: 14px; }
+  #draw-dialog .draw-tools { margin: 8px 0; }
+  #draw-dialog .dialog-foot { margin-top: 10px; }
+  #draw-dialog:not(.show-hint) > .hint { display: none; }
+  .draw-btn.draw-help { display: inline-grid; }
+}
 .draw-canvas[data-tool="text"] { cursor: text; }
 .draw-canvas[data-tool="eraser"] { cursor: cell; }
 .draw-canvas[data-tool="move"] { cursor: default; }

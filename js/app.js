@@ -916,6 +916,7 @@
     if (s.lossy) s.lastFocus = 'ta';
     updateToolbarMode();
     updateEmptyState();
+    paginateNow(); // before focusing and scrolling to it, so the formula is on its right page
     focusSession(s);
     if (!s.lossy) s.mq.moveToRightEnd();
     wrapper.scrollIntoView({ block: 'nearest' });
@@ -1171,6 +1172,9 @@
     if (pendingSize) adoptFontSize(pendingSize);
     liftBlocks();
     contentChanged();
+    // The browser scrolls the caret into view right after this event, so the pages must be
+    // laid out by then (see paginateNow).
+    paginateNow();
   });
 
   // A page break is selected as a whole with a click, ready for Delete.
@@ -1264,6 +1268,15 @@
 
   function schedulePaginate() {
     if (!paginateFrame) paginateFrame = requestAnimationFrame(paginate);
+  }
+
+  // The rules are tied to the place of a line (nth-child). A new line takes the place of the line
+  // after it, and with it that line's space before a page. Laid out in the next frame, the browser
+  // would first scroll the caret into view as if the new line were on the next page, and the
+  // window would jump down for nothing. So after an edit the pages are laid out at once.
+  function paginateNow() {
+    if (paginateFrame) { cancelAnimationFrame(paginateFrame); paginateFrame = 0; }
+    paginate();
   }
 
   function paginate() {
